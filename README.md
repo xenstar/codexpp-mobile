@@ -1,66 +1,103 @@
+<div align="center">
+
 # Codex++ Android（Beta）
+
+把 Android 手机连接到运行 Codex++ 的桌面端，随时查看并继续桌面会话。
+
+[![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)](STATUS.md)
+[![Platform: Android 13+](https://img.shields.io/badge/platform-Android%2013%2B-3ddc84.svg)](android)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/xenstar/codex-relay-mobile/pulls)
 
 [中文](README.md) | [English](README.en.md)
 
-**Codex++ Android** 是一个开源测试版 Android 客户端，用来将手机连接到运行 Codex++ 的桌面电脑，并查看、继续桌面上的会话。
+</div>
 
-本项目基于 MIT 许可的 [OpenCode Mobile](https://github.com/anomalyco/opencode-mobile) 分支开发，并加入 Codex++ 协议适配层。它不是 OpenCode 官方应用，也不是 Codex++ 官方项目。
-
-> **测试版状态**
+> **测试版警告**
 >
-> 连接、会话浏览和部分交互已经可用，但目前仍有许多已知问题，不适合作为稳定版或生产环境客户端。当前实际测试中已经出现发送消息失败、运行中的任务状态不同步、历史消息不完整、Agent/模型选择异常以及界面卡顿等问题。欢迎提交可复现的问题和 Pull Request，一起把它做稳定。
+> 连接、会话浏览和部分交互已经可用，但当前仍有发送消息失败、运行状态不同步、历史消息不完整、Agent/模型选择不可靠和界面卡顿等问题。它还不是稳定版或生产环境客户端，欢迎测试和贡献 Pull Request。
 
-## 为什么做这个项目
+仓库地址为 [`xenstar/codex-relay-mobile`](https://github.com/xenstar/codex-relay-mobile)，用于承载移动端相关源码。**当前完成 Codex++ 适配的是 Android Beta；`ios/` 是上游 OpenCode 源码，尚未实现 Codex++ 集成。**
 
-Codex++ 在桌面上管理会话和任务，但离开电脑后，很难持续查看正在运行的工作并及时继续对话。Codex++ Android 希望提供一个轻量的移动端入口：
+<details>
+<summary>目录</summary>
 
-- 在手机上安全配对一个 Codex++ 桌面端。
-- 查看桌面端会话列表和历史消息。
-- 继续现有对话，并支持停止、审批等必要操作。
-- 在手机和桌面之间保持一致的任务状态。
-- 保留普通 OpenCode 服务器的原有行为，不破坏上游能力。
+- [项目概览](#项目概览)
+- [平台状态](#平台状态)
+- [什么可用、什么不可用](#什么可用什么不可用)
+- [下载测试 APK](#下载测试-apk)
+- [从源码构建与测试](#从源码构建与测试)
+- [参与贡献](#参与贡献)
+- [安全与隐私](#安全与隐私)
+- [开发优先级](#开发优先级)
+- [致谢与许可](#致谢与许可)
 
-我们的原则是先完成最有价值的核心流程：**配对、查看、继续对话、同步状态**。通知、声音和其他附加能力在核心流程稳定前不是优先事项。
+</details>
 
-## 当前实现
+## 项目概览
 
-以下能力已经在代码中实现，并通过模拟服务器或模拟器测试；真实桌面端和不同手机上的验证仍在进行中。
+Codex++ 在桌面上管理会话和任务，但离开电脑后很难继续跟进。Codex++ Android 提供一个轻量的移动端入口：
 
-- 通过二维码、配对链接或手动地址添加服务器。
-- 打开 Codex++ 会话列表并加载线程。
-- 读取历史消息，并在重新连接或重启应用后恢复。
-- 发送消息、接收流式更新、停止生成。
-- 处理部分命令执行和文件修改审批。
-- 映射 Codex++ 提供的模型、Agent、权限模式和合作模式。
-- 从手机创建新会话。
-- 处理连接断开、重新连接、凭据撤销和权限不足。
-- 对不支持的 OpenCode 功能返回安全错误或隐藏入口。
+- 在手机上配对一个 Codex++ 桌面端。
+- 查看会话列表、历史消息和运行状态。
+- 继续对话，并支持停止、审批等必要操作。
+- 保留普通 OpenCode 服务器的原有行为。
 
-## 已知问题
+本项目基于 MIT 许可的 [OpenCode Mobile](https://github.com/anomalyco/opencode-mobile) 分支开发，加入 Android Codex++ 协议适配层。它不是 OpenCode 官方应用，也不是 Codex++ 或 codex-Relay 的官方项目。
 
-以下是测试版当前明确存在或尚未完成验证的问题：
+## 平台状态
 
-- **发送消息可能失败**：在部分真实 Codex++ 桌面端和手机环境中，消息无法发送或无法正确回显。
-- **运行状态不同步**：桌面端已经在运行的任务，手机端可能没有及时显示为运行中，或状态与桌面端不一致。
-- **历史消息不完整**：长会话、切换线程、重启或重新连接后，仍可能出现消息缺失或显示不一致。
-- **Agent / 模型选择不可靠**：选择结果可能与桌面端实际使用的配置不一致。
-- **界面流畅度不足**：与官方 OpenCode 客户端相比仍有卡顿；当前调试构建也会放大性能差异。
-- **附件、上传、富文本审批和通知未完成**：这些能力暂不属于首个稳定版本的范围。
-- **长连接与同步策略仍需优化**：实时事件、轮询、并发写入和断线恢复仍需继续验证。
+| 平台 | Codex++ 支持 | 当前状态 |
+| --- | --- | --- |
+| Android | 已实现适配层 | Beta，可构建测试，真实设备和桌面验收仍在进行 |
+| iOS | 未实现 | 仅保留上游 OpenCode iOS 源码，未验证 Codex++ 配对或聊天 |
 
-## 下载与测试
+## 什么可用、什么不可用
 
-目前项目处于 Beta 阶段，尚未发布稳定版 APK。测试构建会在验证通过后发布到 [Releases](https://github.com/xenstar/codexpp-android/releases)。
+以下区分来自现有单元测试、模拟服务器、模拟器和有限的真实环境检查。完整证据说明见 [STATUS.md](STATUS.md) 和 [backlog.md](backlog.md)。
 
-应用信息：
+| 能力 | 当前状态 |
+| --- | --- |
+| 配对、手动地址和服务器连接 | 已实现，模拟/模拟器路径已验证；真实设备组合仍需完整验收 |
+| 会话列表与打开线程 | 已实现并通过模拟/模拟器测试 |
+| 历史消息、重启与重新连接恢复 | 已有测试；真实长线程仍可能缺失消息 |
+| 发送消息、流式输出、停止 | 路径已实现；真实 Codex++ 桌面端仍可能出现发送失败或回显异常 |
+| 审批命令执行和文件修改 | 仅支持部分审批类型；真实桌面审批闭环仍需验证 |
+| 运行中任务状态同步 | 已知不可靠，真实桌面与手机可能不一致 |
+| Agent / 模型选择 | 当前值与空状态处理已有测试；选择后改变桌面端下一次请求仍未完成 |
+| 从手机创建新会话 | 草稿、首次发送和停止流程已有模拟测试；真实桌面验证未完成 |
+| 睡眠、断网、进程重启恢复 | 模拟/模拟器已有测试；真实手机网络切换测试未完成 |
+| 权限、撤销、过期与重放保护 | 未完成完整验证 |
+| 附件、上传、富文本审批、通知 | 首个 Beta 不包含或尚未完成 |
+| OpenTunnel、Cloudflare 等远程连接 | 尚未实现，排在核心稳定性之后 |
+| UI 流畅度 | 仍慢于官方 OpenCode；缺少同设备对比基准 |
 
-- 应用名称：`Codex++ Android`
-- 正式包名：`ai.codexplus.mobile`
-- 调试包名：`ai.codexplus.mobile.debug`
-- 当前版本名：`0.9.11-codexpp.1`
-- 支持 Android 13 或更高版本
+当前最需要优先修复的是：**真实桌面发送消息失败、运行状态不同步、长会话历史缺失、Agent/模型选择不生效、真实设备验收和 UI 流畅度。**
 
-如果你想先自行构建：
+## 下载测试 APK
+
+测试版 APK 发布在 [Releases](https://github.com/xenstar/codex-relay-mobile/releases)：
+
+- 当前测试构建：[`v0.9.11-codexpp.1-beta`](https://github.com/xenstar/codex-relay-mobile/releases/tag/v0.9.11-codexpp.1-beta)
+- 文件名：`CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk`
+- 要求：Android 13 或更高版本
+- 这是 **debug 签名测试包**，不是生产签名版本；已知问题见上方状态表
+
+连接手机后可用 ADB 安装：
+
+```bash
+adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk
+```
+
+## 从源码构建与测试
+
+环境要求：
+
+- JDK 17
+- Android SDK Platform 37
+- 已设置 `JAVA_HOME` 和 `ANDROID_HOME`
+
+Linux / macOS：
 
 ```bash
 cd android
@@ -75,62 +112,48 @@ cd android
 .\gradlew.bat :app:assembleDebug
 ```
 
-构建需要：
-
-- JDK 17
-- Android SDK Platform 37
-- 已正确设置 `JAVA_HOME` 和 `ANDROID_HOME`
-
-调试 APK 默认输出到 `android/app/build/outputs/apk/debug/app-debug.apk`。
-
-安装到已连接的手机：
-
-```bash
-adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-```
+调试 APK 输出到 `android/app/build/outputs/apk/debug/app-debug.apk`。
 
 ## 参与贡献
 
-**我们需要你的帮助。** 这个项目有潜力成为类似 OpenCode 的移动端体验，但当前仍有不少协议、状态同步、性能和真实设备兼容性问题，单靠维护者无法快速完成。
+**我们欢迎 Issue 和 Pull Request。** 不需要预先加入协作者名单；可以直接从分支提交 PR。较大的协议、安全、界面或架构改动，请先创建 Issue 讨论范围。
 
-欢迎以下贡献：
+优先欢迎：
 
-- 提交可复现的 Bug，尤其是手机型号、Android 版本、Codex++ 桌面版本和具体操作步骤。
-- 修复 Kotlin / Jetpack Compose 界面、状态管理、性能或可访问性问题。
-- 改进 Codex++ 协议适配、连接恢复、流式消息和并发处理。
-- 在真实 Android 手机和不同桌面系统上做兼容性测试。
-- 改进文档、翻译和测试工具。
+- 在真实 Android 手机和 Codex++ 桌面端复现问题。
+- 修复发送消息、运行状态同步、历史消息和 Agent/模型选择问题。
+- 改进 Kotlin / Jetpack Compose、状态管理、性能和安全边界。
+- 补充测试、基准和文档。
+- 实现 iOS 端 Codex++ 适配。
 
-工作方式：
+提交 PR 前：
 
-1. 先搜索已有 Issue，避免重复报告。
-2. 小型修复可以直接创建 Pull Request。
-3. 较大的协议、界面或架构调整，请先创建 Issue 讨论范围。
-4. 每个 Pull Request 尽量只解决一个明确问题，并补充对应测试。
-5. 提交前运行相关测试和构建命令。
+1. 关联对应的 [backlog.md](backlog.md) 任务或 Issue。
+2. 保持一个 PR 解决一个明确问题。
+3. 补充相关测试并说明运行过的命令。
+4. 说明真实设备/模拟器验证情况。
+5. 不要在 Issue、PR、日志或截图中公开配对链接、令牌、Cookie 或个人信息。
 
-**隐私提醒：** 在 Issue、日志、截图或 Pull Request 中，绝对不要公开配对链接、配对码、访问令牌、Cookie、私人仓库路径、家庭/公司网络地址或其他个人信息。截图和日志请先脱敏。
+## 安全与隐私
 
-## 开发重点
+- 安全漏洞请使用 [SECURITY.md](SECURITY.md) 中的私下报告流程，不要先创建公开 Issue。
+- 讨论中绝对不要张贴配对链接、配对码、访问令牌、Cookie、私人仓库路径、家庭或公司网络地址。
+- 仓库已启用 Secret Scanning、Push Protection、分支保护和私密漏洞报告；默认分支禁止强制推送和删除，并启用线性历史与对话解决要求。
 
-当前优先级从高到低：
+## 开发优先级
 
-1. 修复真实桌面端上的消息发送和回显。
-2. 让运行中的任务状态与桌面端实时一致。
+1. 修复真实桌面端消息发送与回显。
+2. 让运行中的任务状态与桌面端一致。
 3. 保证长会话、重启和断线后的历史消息完整。
-4. 修复 Agent / 模型选择与桌面端不一致的问题。
+4. 修复 Agent / 模型选择，并验证桌面端实际行为。
 5. 测量并改善滚动、流式输出和页面切换性能。
-6. 完成权限、撤销、重连和真实设备验收。
-7. 再评估远程连接、OpenTunnel、Cloudflare 和通知等扩展能力。
-
-完整的公开任务列表见 [backlog.md](backlog.md)。
+6. 完成权限、撤销、重连和真实设备兼容性验收。
+7. 再推进 iOS、远程连接、通知等扩展能力。
 
 ## 致谢与许可
 
-本项目的 Android 基础来自 MIT 许可的 [OpenCode Mobile / OpenCode](https://github.com/anomalyco/opencode-mobile)，原始 `LICENSE` 和版权声明保持不变。
-
-感谢 [codex-Relay](https://github.com/gronxb/codex-relay)（Apache-2.0）提供的开源移动远程控制与配对设计参考；本项目没有打包其代码。
-
-本项目是社区分支，与 OpenCode、Anomaly 或 codex-Relay 的维护者没有隶属或官方背书关系。
+- Android 基础来自 MIT 许可的 [OpenCode Mobile / OpenCode](https://github.com/anomalyco/opencode-mobile)；原始 `LICENSE` 和版权声明保持不变。
+- 感谢 [codex-Relay](https://github.com/gronxb/codex-relay)（Apache-2.0）提供的开源移动远程控制与配对设计参考；本项目没有打包其代码。
+- 本项目是社区分支，与 OpenCode、Anomaly 或 codex-Relay 的维护者没有隶属或官方背书关系。
 
 本项目使用 [MIT License](LICENSE)。

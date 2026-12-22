@@ -2,11 +2,16 @@
 
 > Last updated: 2026-12-22
 >
-> This is the sanitized public backlog for the Codex++ Android beta. It summarizes the work that is safe and useful to share with contributors. Private test logs, credentials, local test-machine paths, and raw evidence are intentionally not included.
+> This is the sanitized public backlog for the Codex++ Android beta. It summarizes the work that is safe and useful to share with contributors. Private test logs, credentials, local test-machine paths, and raw evidence are intentionally not included. For the working/not-working evidence summary, see [STATUS.md](STATUS.md).
 
 ## Beta objective
 
 Make the 20 percent of mobile workflow that matters work reliably: **pair securely, view a desktop thread, continue the conversation, stop work when needed, and keep state aligned with the desktop**.
+
+## Platform scope
+
+- **Android:** Codex++ adapter implemented; current beta focus.
+- **iOS:** upstream OpenCode source is present, but there is no Codex++ adapter, build validation, or acceptance coverage yet.
 
 ## Immediate blockers
 
@@ -25,10 +30,10 @@ These are the issues most worth fixing before adding new features:
 | ID | Area | Status | Current outcome / next step |
 | --- | --- | --- | --- |
 | CPM-1 | Stock OpenCode Android protocol trace | Done | Pairing, authentication, event, and session requests were recorded with sanitized fixtures. |
-| CPM-2 | Map Codex++ desktop sessions to phone operations | Done | Route mapping, session identifiers, history, approvals, stop, and error paths were documented. |
-| CPM-3 | Test the unmodified Android app with Codex++ | Done | The stock app required too much server emulation; the maintainable path is an Android fork. |
+| CPM-2 | Map Codex++ desktop sessions to phone operations | In progress | Route mapping and sanitized fixtures are recorded; the final acceptance gate remains open. |
+| CPM-3 | Test the unmodified Android app with Codex++ | In progress | The fork decision is documented; the final acceptance gate remains open. |
 | CPM-4 | Implement the Android connection path | In progress | Codex++ adapter and server guards are implemented; real phone and desktop acceptance still needs work. |
-| CPM-5 | Device permissions and revocation | In progress | Phone-side rejection and revocation behavior are covered in tests; desktop-side expiry, replay, host, and role enforcement still need validation. |
+| CPM-5 | Device permissions and revocation | In progress | Adapter-level boundaries exist; expiry, replay, host, role, and live revocation enforcement still need validation. |
 | CPM-6 | OpenTunnel remote access | Planned | Not started. Revisit after the core local/LAN flow is stable. |
 | CPM-7 | Cloudflare and private connection options | Planned | Not started. Must preserve trusted endpoints and device permissions. |
 | CPM-8 | Continue conversations and handle approvals | In progress | Send, stream, stop, and limited approval paths exist; real-world sending and approval behavior still need fixes and verification. |

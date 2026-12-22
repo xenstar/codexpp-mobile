@@ -1,79 +1,95 @@
+<div align="center">
+
 # Codex++ Android (Beta)
+
+Connect an Android phone to a desktop running Codex++ so you can view and continue desktop conversations from your phone.
+
+[![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)](STATUS.md)
+[![Platform: Android 13+](https://img.shields.io/badge/platform-Android%2013%2B-3ddc84.svg)](android)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/xenstar/codex-relay-mobile/pulls)
 
 [中文](README.md) | [English](README.en.md)
 
-**Codex++ Android** is an open-source beta Android client for connecting a phone to a desktop running Codex++ so you can view and continue desktop conversations from your phone.
+</div>
 
-The project is based on the MIT-licensed [OpenCode Mobile](https://github.com/anomalyco/opencode-mobile) app and adds a Codex++ protocol adapter. It is not an official OpenCode app or an official Codex++ project.
-
-> **Beta status**
+> **Beta warning**
 >
-> Pairing, thread browsing, and some interactions work today, but there are still many known bugs. This is not yet a stable or production-ready client. Real-world testing has already exposed failed message sends, running-task state that does not sync, incomplete conversation history, unreliable agent/model selection, and UI lag. Reproducible reports and pull requests are welcome.
+> Pairing, thread browsing, and parts of the interaction flow are implemented, but message sending can fail, running state can fall out of sync, history can be incomplete, agent/model selection is unreliable, and the UI still lags. This is not a stable or production-ready client. Testing and pull requests are welcome.
 
-## Why this project exists
+The repository is [`xenstar/codex-relay-mobile`](https://github.com/xenstar/codex-relay-mobile), used as the mobile project umbrella. **The Codex++ integration is an Android Beta; `ios/` contains upstream OpenCode source and has no Codex++ integration yet.**
 
-Codex++ manages conversations and work on the desktop, but it is difficult to keep an eye on running work or continue a conversation after leaving the computer. Codex++ Android aims to provide a focused mobile entry point:
+<details>
+<summary>Table of Contents</summary>
 
-- Pair securely with a Codex++ desktop once.
-- View desktop conversation lists and message history.
-- Continue existing conversations, with the essential stop and approval controls.
-- Keep task state consistent between the phone and desktop.
+- [Overview](#overview)
+- [Platform status](#platform-status)
+- [What works and what does not](#what-works-and-what-does-not)
+- [Download the test APK](#download-the-test-apk)
+- [Build and test from source](#build-and-test-from-source)
+- [Contributing](#contributing)
+- [Security and privacy](#security-and-privacy)
+- [Development priorities](#development-priorities)
+- [Credits and license](#credits-and-license)
+
+</details>
+
+## Overview
+
+Codex++ manages conversations and work on the desktop, but it is hard to keep following them after leaving the computer. Codex++ Android provides a lightweight mobile entry point:
+
+- Pair a phone with a Codex++ desktop.
+- View threads, history, and running state.
+- Continue conversations with the essential stop and approval controls.
 - Preserve existing behavior for regular OpenCode servers.
 
-The project follows a Pareto-first approach: **pair, view, continue a conversation, and keep state in sync**. Notifications, sounds, and secondary features are not priorities until the core flow is reliable.
+This project is a modified fork of the MIT-licensed [OpenCode Mobile](https://github.com/anomalyco/opencode-mobile) with an Android Codex++ protocol adapter. It is not an official OpenCode app and is not an official Codex++ or codex-Relay project.
 
-## Current implementation
+## Platform status
 
-The code currently includes the following paths. They have been exercised against a mock server and Android emulator, but validation against real desktop setups and a wider range of phones is still in progress.
+| Platform | Codex++ support | Current state |
+| --- | --- | --- |
+| Android | Adapter implemented | Beta; buildable for testing, real-device and desktop acceptance is still in progress |
+| iOS | Not implemented | Upstream OpenCode iOS source only; Codex++ pairing and chat are not verified |
 
-- QR-code, pairing-link, and manual server setup.
-- Codex++ thread listing and thread opening.
-- History loading, reconnect recovery, and process-restart recovery.
-- Message sending, streamed updates, and stop handling.
-- Limited command-execution and file-change approvals.
-- Mapping of Codex++ models, agents, permission modes, and collaboration modes.
-- Creating a new session from the phone.
-- Reconnect, credential revocation, and insufficient-permission handling.
-- Safe errors or hidden entry points for unsupported OpenCode features.
+## What works and what does not
 
-## Known issues
+This summary is based on existing unit tests, mock servers, emulator checks, and limited real-environment testing. See [STATUS.md](STATUS.md) and [backlog.md](backlog.md) for the evidence breakdown.
 
-The beta currently has these confirmed or still-unverified problems:
+| Capability | Current state |
+| --- | --- |
+| Pairing, manual server entry, connection | Implemented and exercised in mock/emulator paths; full real-device matrix is incomplete |
+| Thread list and opening a thread | Implemented and covered by mock/emulator tests |
+| History, restart, reconnect recovery | Tests exist; real long threads can still lose messages |
+| Sending, streaming, stop | Paths exist; real Codex++ desktop setups still report send or echo failures |
+| Command and file-change approvals | Limited approval types only; live desktop round-trip still needs verification |
+| Running task state sync | Known unreliable; phone and desktop can disagree |
+| Agent / model selection | Display and empty-state handling are tested; changing the desktop's next request is still unfinished |
+| Creating a new session from the phone | Draft, first-send, and stop paths are mock-tested; real desktop validation is pending |
+| Sleep, network change, process restart | Covered in mock/emulator tests; testing on real phones is incomplete |
+| Permissions, revocation, expiry, replay protection | Not fully verified |
+| Attachments, uploads, rich approvals, notifications | Not part of the first beta or still incomplete |
+| OpenTunnel, Cloudflare remote access | Not implemented; lower priority than core stability |
+| UI smoothness | Still slower than the official OpenCode app; no matching on-device benchmark yet |
 
-- **Message sending can fail.** Some real Codex++ desktop and phone combinations do not send or echo messages correctly.
-- **Running state is out of sync.** Work already running on the desktop may not appear as active on the phone, or may show a different state.
-- **History can be incomplete.** Long conversations may still lose or misorder messages after switching threads, restarting, or reconnecting.
-- **Agent/model selection is unreliable.** The selected value may not match what the desktop actually uses.
-- **The UI can feel slow.** Scrolling and streaming are not yet at parity with stock OpenCode, and debug builds make the gap more visible.
-- **Attachments, uploads, rich approvals, and notifications are unfinished.** They are outside the first stable-release scope.
-- **Connection and sync behavior still needs work.** Real-time events, polling, concurrent writers, and recovery after sleep or network changes need more validation.
+The immediate priorities are: **real desktop message sending, running-state sync, complete long-thread history, working agent/model selection, real-device acceptance, and UI smoothness.**
 
-## Download and testing
+## Download the test APK
 
-No stable APK is available yet. Verified test builds will be published under [Releases](https://github.com/xenstar/codexpp-android/releases).
+Test builds are published under [Releases](https://github.com/xenstar/codex-relay-mobile/releases):
 
-App details:
+- Current test build: [`v0.9.11-codexpp.1-beta`](https://github.com/xenstar/codex-relay-mobile/releases/tag/v0.9.11-codexpp.1-beta)
+- File: `CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk`
+- Requirement: Android 13 or newer
+- This is a **debug-signed test build**, not a production-signed release; see the known issues above
 
-- App name: `Codex++ Android`
-- Release package: `ai.codexplus.mobile`
-- Debug package: `ai.codexplus.mobile.debug`
-- Current version name: `0.9.11-codexpp.1`
-- Requires Android 13 or newer
-
-To build locally:
+Install with ADB:
 
 ```bash
-cd android
-./scripts/check.sh
-./gradlew :app:assembleDebug
+adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk
 ```
 
-On Windows PowerShell:
-
-```powershell
-cd android
-.\gradlew.bat :app:assembleDebug
-```
+## Build and test from source
 
 Requirements:
 
@@ -81,56 +97,63 @@ Requirements:
 - Android SDK Platform 37
 - `JAVA_HOME` and `ANDROID_HOME` configured
 
-The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`.
-
-Install it on a connected phone:
+Linux / macOS:
 
 ```bash
-adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+cd android
+./scripts/check.sh
+./gradlew :app:assembleDebug
 ```
+
+Windows PowerShell:
+
+```powershell
+cd android
+.\gradlew.bat :app:assembleDebug
+```
+
+The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Contributing
 
-**We need contributors.** The project has strong potential as an OpenCode-style mobile experience, but there is still substantial protocol, synchronization, performance, and real-device compatibility work to do.
+**Issues and pull requests are welcome.** You do not need to be added as a collaborator first; open a PR from your branch. For larger protocol, security, UI, or architecture changes, open an issue first so the scope can be agreed.
 
 Help is especially welcome in these areas:
 
-- Reproducible bug reports with phone model, Android version, Codex++ desktop version, and exact steps.
-- Kotlin / Jetpack Compose fixes for UI, state management, performance, and accessibility.
-- Codex++ protocol, reconnect, streaming, and concurrency fixes.
-- Real-device testing across Android phones and desktop operating systems.
-- Documentation, translations, and test tooling.
+- Reproduce bugs on real Android phones and Codex++ desktops.
+- Fix message sending, running-state sync, history, and agent/model selection.
+- Improve Kotlin / Jetpack Compose, state management, performance, and security boundaries.
+- Add tests, benchmarks, and documentation.
+- Implement Codex++ support for iOS.
 
-How to contribute:
+Before opening a PR:
 
-1. Search existing issues first.
-2. Small fixes can go straight to a pull request.
-3. For larger protocol, UI, or architecture changes, open an issue first so the scope can be discussed.
-4. Keep each pull request focused on one problem and add tests where practical.
-5. Run the relevant tests and build command before submitting.
+1. Link the relevant [backlog.md](backlog.md) item or issue.
+2. Keep each PR focused on one problem.
+3. Add relevant tests and report the commands you ran.
+4. State what was verified on a real device or emulator.
+5. Never expose pairing links, tokens, cookies, or personal data in issues, PRs, logs, or screenshots.
 
-**Privacy warning:** Never include pairing links, pairing codes, access tokens, cookies, private repository paths, home or office network addresses, or other personal information in issues, logs, screenshots, or pull requests. Redact all shared screenshots and logs.
+## Security and privacy
+
+- Report security vulnerabilities privately using [SECURITY.md](SECURITY.md); do not open a public issue first.
+- Never post pairing links, pairing codes, access tokens, cookies, private repository paths, or home/office network addresses.
+- The repository has Secret Scanning, Push Protection, branch protection, and private vulnerability reporting enabled. The default branch rejects force pushes and deletions and requires linear history and resolved conversations.
 
 ## Development priorities
 
-Current priority order:
-
 1. Fix message sending and echo on real desktop setups.
 2. Keep running task state aligned with the desktop.
-3. Make history complete across long conversations, restarts, and reconnects.
-4. Fix agent/model selection mismatches.
+3. Make history complete across long threads, restarts, and reconnects.
+4. Fix agent/model selection and verify what the desktop actually uses.
 5. Measure and improve scrolling, streaming, and navigation performance.
-6. Complete permission, revocation, reconnect, and real-device acceptance testing.
-7. Revisit remote connectivity, OpenTunnel, Cloudflare, and notifications later.
-
-See [backlog.md](backlog.md) for the public task list.
+6. Complete permission, revocation, reconnect, and real-device compatibility testing.
+7. Revisit iOS, remote connectivity, notifications, and secondary features later.
 
 ## Credits and license
 
-The Android foundation comes from the MIT-licensed [OpenCode Mobile / OpenCode](https://github.com/anomalyco/opencode-mobile). The original `LICENSE` and copyright notice are preserved.
-
-Thanks to [codex-Relay](https://github.com/gronxb/codex-relay) (Apache-2.0) for its open-source mobile remote-control and pairing design reference. No code from it is bundled in this project.
-
-This is a community fork and is not affiliated with or endorsed by OpenCode, Anomaly, or the codex-Relay maintainers.
+- Android foundation: MIT-licensed [OpenCode Mobile / OpenCode](https://github.com/anomalyco/opencode-mobile); the original `LICENSE` and copyright notice are preserved.
+- Design reference: [codex-Relay](https://github.com/gronxb/codex-relay) (Apache-2.0); no code from it is bundled in this project.
+- This is a community fork and is not affiliated with or endorsed by OpenCode, Anomaly, or the codex-Relay maintainers.
 
 This project is licensed under the [MIT License](LICENSE).
