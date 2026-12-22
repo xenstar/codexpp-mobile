@@ -1,10 +1,10 @@
-# Codex++ Android — Public Backlog
+# Codex++ Mobile — Public Backlog
 
 [中文](backlog.md) | [English](backlog.en.md)
 
 > Last updated: 2026-12-22
 >
-> This is the sanitized public backlog for the Codex++ Android beta. It summarizes the work that is safe and useful to share with contributors. Private test logs, credentials, local test-machine paths, and raw evidence are intentionally not included. For the working/not-working evidence summary, see [STATUS.en.md](STATUS.en.md).
+> This is the sanitized public backlog for the Codex++ Mobile Android beta. It summarizes the work that is safe and useful to share with contributors. Private test logs, credentials, local test-machine paths, and raw evidence are intentionally not included. For the working/not-working evidence summary, see [STATUS.en.md](STATUS.en.md).
 
 ## Beta objective
 

@@ -1,4 +1,4 @@
-# Codex++ Android — Beta 状态
+# Codex++ Mobile — Android Beta 状态
 
 [中文](STATUS.md) | [English](STATUS.en.md)
 

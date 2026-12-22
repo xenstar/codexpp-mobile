@@ -1,13 +1,13 @@
 <div align="center">
 
-# Codex++ Android（Beta）
+# Codex++ Mobile（Beta）
 
-把 Android 手机连接到运行 Codex++ 的桌面端，随时查看并继续桌面会话。
+把 Android 手机连接到运行 Codex++ 的桌面端，随时查看并继续桌面会话。当前 Codex++ 适配版是 Android Beta。
 
 [![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)](STATUS.md)
 [![Platform: Android 13+](https://img.shields.io/badge/platform-Android%2013%2B-3ddc84.svg)](android)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/xenstar/codex-relay-mobile/pulls)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/xenstar/codexpp-mobile/pulls)
 
 [中文](README.md) | [English](README.en.md)
 
@@ -17,7 +17,7 @@
 >
 > 连接、会话浏览和部分交互已经可用，但当前仍有发送消息失败、运行状态不同步、历史消息不完整、Agent/模型选择不可靠和界面卡顿等问题。它还不是稳定版或生产环境客户端，欢迎测试和贡献 Pull Request。
 
-仓库地址为 [`xenstar/codex-relay-mobile`](https://github.com/xenstar/codex-relay-mobile)，用于承载移动端相关源码。**当前完成 Codex++ 适配的是 Android Beta；`ios/` 是上游 OpenCode 源码，尚未实现 Codex++ 集成。**
+仓库地址为 [`xenstar/codexpp-mobile`](https://github.com/xenstar/codexpp-mobile)，用于承载 Codex++ Mobile 相关源码。**当前完成 Codex++ 适配的是 Android Beta；`ios/` 是上游 OpenCode 源码，尚未实现 Codex++ 集成。**
 
 <details>
 <summary>目录</summary>
@@ -36,7 +36,7 @@
 
 ## 项目概览
 
-Codex++ 在桌面上管理会话和任务，但离开电脑后很难继续跟进。Codex++ Android 提供一个轻量的移动端入口：
+Codex++ 在桌面上管理会话和任务，但离开电脑后很难继续跟进。Codex++ Mobile 提供一个轻量的移动端入口：
 
 - 在手机上配对一个 Codex++ 桌面端。
 - 查看会话列表、历史消息和运行状态。
@@ -78,9 +78,9 @@ Codex++ 在桌面上管理会话和任务，但离开电脑后很难继续跟进
 
 ## 下载测试 APK
 
-测试版 APK 发布在 [Releases](https://github.com/xenstar/codex-relay-mobile/releases)：
+测试版 APK 发布在 [Releases](https://github.com/xenstar/codexpp-mobile/releases)：
 
-- 当前测试构建：[`v0.9.11-codexpp.1-beta`](https://github.com/xenstar/codex-relay-mobile/releases/tag/v0.9.11-codexpp.1-beta)
+- 当前测试构建：[`v0.9.11-codexpp.1-beta`](https://github.com/xenstar/codexpp-mobile/releases/tag/v0.9.11-codexpp.1-beta)
 - 文件名：`CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk`
 - 要求：Android 13 或更高版本
 - 这是 **debug 签名测试包**，不是生产签名版本；已知问题见上方状态表

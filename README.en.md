@@ -1,13 +1,13 @@
 <div align="center">
 
-# Codex++ Android (Beta)
+# Codex++ Mobile (Beta)
 
-Connect an Android phone to a desktop running Codex++ so you can view and continue desktop conversations from your phone.
+Connect an Android phone to a desktop running Codex++ so you can view and continue desktop conversations from your phone. The current Codex++ adapter is an Android Beta.
 
 [![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)](STATUS.en.md)
 [![Platform: Android 13+](https://img.shields.io/badge/platform-Android%2013%2B-3ddc84.svg)](android)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/xenstar/codex-relay-mobile/pulls)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/xenstar/codexpp-mobile/pulls)
 
 [中文](README.md) | [English](README.en.md)
 
@@ -17,7 +17,7 @@ Connect an Android phone to a desktop running Codex++ so you can view and contin
 >
 > Pairing, thread browsing, and parts of the interaction flow are implemented, but message sending can fail, running state can fall out of sync, history can be incomplete, agent/model selection is unreliable, and the UI still lags. This is not a stable or production-ready client. Testing and pull requests are welcome.
 
-The repository is [`xenstar/codex-relay-mobile`](https://github.com/xenstar/codex-relay-mobile), used as the mobile project umbrella. **The Codex++ integration is an Android Beta; `ios/` contains upstream OpenCode source and has no Codex++ integration yet.**
+The repository is [`xenstar/codexpp-mobile`](https://github.com/xenstar/codexpp-mobile), used as the Codex++ Mobile project umbrella. **The Codex++ integration is an Android Beta; `ios/` contains upstream OpenCode source and has no Codex++ integration yet.**
 
 <details>
 <summary>Table of Contents</summary>
@@ -36,7 +36,7 @@ The repository is [`xenstar/codex-relay-mobile`](https://github.com/xenstar/code
 
 ## Overview
 
-Codex++ manages conversations and work on the desktop, but it is hard to keep following them after leaving the computer. Codex++ Android provides a lightweight mobile entry point:
+Codex++ manages conversations and work on the desktop, but it is hard to keep following them after leaving the computer. Codex++ Mobile provides a lightweight mobile entry point:
 
 - Pair a phone with a Codex++ desktop.
 - View threads, history, and running state.
@@ -78,9 +78,9 @@ The immediate priorities are: **real desktop message sending, running-state sync
 
 ## Download the test APK
 
-Test builds are published under [Releases](https://github.com/xenstar/codex-relay-mobile/releases):
+Test builds are published under [Releases](https://github.com/xenstar/codexpp-mobile/releases):
 
-- Current test build: [`v0.9.11-codexpp.1-beta`](https://github.com/xenstar/codex-relay-mobile/releases/tag/v0.9.11-codexpp.1-beta)
+- Current test build: [`v0.9.11-codexpp.1-beta`](https://github.com/xenstar/codexpp-mobile/releases/tag/v0.9.11-codexpp.1-beta)
 - File: `CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk`
 - Requirement: Android 13 or newer
 - This is a **debug-signed test build**, not a production-signed release; see the known issues above

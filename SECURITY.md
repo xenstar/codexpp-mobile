@@ -16,7 +16,7 @@
 
 请使用 GitHub 私密漏洞报告：
 
-https://github.com/xenstar/codex-relay-mobile/security/advisories/new
+https://github.com/xenstar/codexpp-mobile/security/advisories/new
 
 报告中请包含：
 

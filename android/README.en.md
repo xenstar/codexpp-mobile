@@ -1,4 +1,4 @@
-# OpenCode for Android (Codex++ Android fork)
+# OpenCode for Android (Codex++ Mobile fork)
 
 [中文](README.md) | [English](README.en.md)
 
@@ -24,7 +24,7 @@ issue first. Read the root README for the beta scope, privacy rules, and build c
 
 ## Download and install the test build
 
-Test APKs are published under the repository-root [Releases](https://github.com/xenstar/codex-relay-mobile/releases).
+Test APKs are published under the repository-root [Releases](https://github.com/xenstar/codexpp-mobile/releases).
 
 Current test build:
 

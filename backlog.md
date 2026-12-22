@@ -1,10 +1,10 @@
-# Codex++ Android — 公开任务列表
+# Codex++ Mobile — 公开任务列表
 
 [中文](backlog.md) | [English](backlog.en.md)
 
 > 最后更新：2026-12-22
 >
-> 这是 Codex++ Android Beta 的公开任务列表，只保留适合公开给贡献者的内容。私有测试日志、凭据、本地测试机路径和原始证据不会包含在这里。当前可用/不可用的证据总结见 [STATUS.md](STATUS.md)。
+> 这是 Codex++ Mobile Android Beta 的公开任务列表，只保留适合公开给贡献者的内容。私有测试日志、凭据、本地测试机路径和原始证据不会包含在这里。当前可用/不可用的证据总结见 [STATUS.md](STATUS.md)。
 
 ## Beta 目标
 

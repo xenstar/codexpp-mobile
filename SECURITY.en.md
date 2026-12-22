@@ -16,7 +16,7 @@ Do **not** open a public issue for a vulnerability or credential leak.
 
 Use GitHub's private vulnerability reporting:
 
-https://github.com/xenstar/codex-relay-mobile/security/advisories/new
+https://github.com/xenstar/codexpp-mobile/security/advisories/new
 
 Include:
 

@@ -1,4 +1,4 @@
-# OpenCode for Android（Codex++ Android 分支）
+# OpenCode for Android（Codex++ Mobile 分支）
 
 [中文](README.md) | [English](README.en.md)
 
@@ -19,7 +19,7 @@
 
 ## 下载与安装测试版
 
-测试版 APK 发布在根仓库的 [Releases](https://github.com/xenstar/codex-relay-mobile/releases)。
+测试版 APK 发布在根仓库的 [Releases](https://github.com/xenstar/codexpp-mobile/releases)。
 
 当前测试构建：
 

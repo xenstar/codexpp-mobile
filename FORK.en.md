@@ -1,11 +1,11 @@
-# Codex++ Android (OpenCode Mobile fork)
+# Codex++ Mobile (OpenCode Mobile fork)
 
 [中文](FORK.md) | [English](FORK.en.md)
 
 This repository is a community Android-focused fork of
 [anomalyco/opencode-mobile](https://github.com/anomalyco/opencode-mobile), based on the
 `android/v0.9.11` release at commit `4336aa02e4174c05d1c0fdbc519bc9d23b1c8f4e`.
-It is published under the repository name `xenstar/codex-relay-mobile`.
+It is published under the repository name `xenstar/codexpp-mobile`.
 
 - **Upstream license:** MIT. The original `LICENSE` is kept unchanged.
 - **Fork application ID:** `ai.codexplus.mobile` (`ai.codexplus.mobile.debug` for debug builds).
