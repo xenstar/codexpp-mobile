@@ -51,12 +51,15 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -75,6 +78,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -213,6 +217,17 @@ object CodexPlusAdapter {
             size > THREAD_SYNC_BASELINES
     }
     private val threadSyncLock = Any()
+
+    /**
+     * The one persistent live thread stream per server while events are being collected. The map
+     * is keyed by [OpenCodeServer.persistenceID]; opening another thread closes the previous socket
+     * and clears its resume baseline before a new connection starts.
+     */
+    private val liveByServer = ConcurrentHashMap<String, CodexPlusThreadLive>()
+    private val liveThreadLock = Any()
+    private val liveEventSubscribers = HashMap<String, Int>()
+    private val liveInvalidationListeners = ConcurrentHashMap<String, CopyOnWriteArrayList<(String) -> Unit>>()
+    private val unsupportedLiveServers = ConcurrentHashMap.newKeySet<String>()
 
     suspend fun redeemPairing(link: OpenCodePairingLink): OpenCodeServer {
         if (link.protocol != OpenCodeProtocol.CodexPlus) {
@@ -1219,78 +1234,99 @@ object CodexPlusAdapter {
     suspend fun defaultDirectory(server: OpenCodeServer): String? =
         homeSnapshot(server).defaultDirectory
 
-    fun events(server: OpenCodeServer): Flow<OpenCodeServerEvent> = flow {
-        var cursor: String? = null
-        var previous: Map<String, ThreadRow>? = null
-        while (currentCoroutineContext().isActive) {
-            val known = previous
-            if (known == null) {
-                val initialChanges = codexPlusRequest(server, "GET", "/api/changes") as? JsonObject
-                    ?: throw OpenCodeClientError("The server returned an invalid Codex++ change response.")
-                val nextCursor = initialChanges.fieldString("cursor") ?: cursor
-                // Deletion is inferred by diffing snapshots, so the snapshot must cover every
-                // thread-list page; an unseen row on page 2 is not a deleted thread.
-                previous = requestEventThreadRows(server).associateBy { it.session.id }
-                // Commit only after the matching thread snapshot was read successfully.
-                cursor = nextCursor
-                emit(OpenCodeServerEvent.Connected)
-                continue
+    fun events(server: OpenCodeServer): Flow<OpenCodeServerEvent> = channelFlow {
+        val liveUpdates = Channel<String>(Channel.UNLIMITED)
+        val unregisterLiveEvents = registerLiveEvents(server.persistenceID) { sessionID ->
+            liveUpdates.trySend(sessionID)
+        }
+        suspend fun publish(event: OpenCodeServerEvent) {
+            send(event)
+            // channelFlow buffers sends, so yield lets a collector that took its last event cancel
+            // this loop before it starts another long poll.
+            yield()
+        }
+        val livePump = launch {
+            for (sessionID in liveUpdates) {
+                publish(OpenCodeServerEvent.MessageInvalidated(sessionID))
             }
-            val query = buildList {
-                cursor?.let { add("since" to it) }
-            }
-            // Foreground poll: no `idle=1`, so the desktop holds the request for its normal
-            // window (~14s). The 20s client timeout covers that hold; the background idle
-            // variant (40s server hold) is reserved for a future background worker.
-            val data = codexPlusRequest(
-                server = server,
-                method = "GET",
-                path = "/api/changes",
-                query = query,
-                timeout = 20.seconds,
-                longPoll = true,
-            ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ change response.")
-            val nextCursor = data.fieldString("cursor") ?: cursor
-            if (data.boolField("changed") != true) {
-                cursor = nextCursor
-                continue
-            }
-            val next = requestEventThreadRows(server).associateBy { it.session.id }
-            // Changed polls also refresh pending approvals through the existing attention path.
-            // The change cursor is committed only after this reconciliation has succeeded.
-            emit(OpenCodeServerEvent.AttentionChanged(null))
-            for ((id, row) in next) {
-                val old = known[id]
-                if (old == null) {
-                    // Archived rows are kept in the snapshot only to tell archiving apart from
-                    // deletion. A thread first seen archived is not announced as newly created;
-                    // its later unarchive emits SessionArchiveChanged for the snapshot refresh.
-                    if (!row.session.isArchived) emit(OpenCodeServerEvent.SessionCreated(id, null))
-                } else {
-                    if (old.session.serverTitle != row.session.serverTitle) {
-                        emit(OpenCodeServerEvent.SessionRenamed(id, row.session.title))
+        }
+        try {
+            var cursor: String? = null
+            var previous: Map<String, ThreadRow>? = null
+            while (currentCoroutineContext().isActive) {
+                val known = previous
+                if (known == null) {
+                    val initialChanges = codexPlusRequest(server, "GET", "/api/changes") as? JsonObject
+                        ?: throw OpenCodeClientError("The server returned an invalid Codex++ change response.")
+                    val nextCursor = initialChanges.fieldString("cursor") ?: cursor
+                    // Deletion is inferred by diffing snapshots, so the snapshot must cover every
+                    // thread-list page; an unseen row on page 2 is not a deleted thread.
+                    previous = requestEventThreadRows(server).associateBy { it.session.id }
+                    // Commit only after the matching thread snapshot was read successfully.
+                    cursor = nextCursor
+                    publish(OpenCodeServerEvent.Connected)
+                    continue
+                }
+                val query = buildList {
+                    cursor?.let { add("since" to it) }
+                }
+                // Foreground poll: no `idle=1`, so the desktop holds the request for its normal
+                // window (~14s). The 20s client timeout covers that hold; the background idle
+                // variant (40s server hold) is reserved for a future background worker.
+                val data = codexPlusRequest(
+                    server = server,
+                    method = "GET",
+                    path = "/api/changes",
+                    query = query,
+                    timeout = 20.seconds,
+                    longPoll = true,
+                ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ change response.")
+                val nextCursor = data.fieldString("cursor") ?: cursor
+                if (data.boolField("changed") != true) {
+                    cursor = nextCursor
+                    continue
+                }
+                val next = requestEventThreadRows(server).associateBy { it.session.id }
+                // Changed polls also refresh pending approvals through the existing attention path.
+                // The change cursor is committed only after this reconciliation has succeeded.
+                publish(OpenCodeServerEvent.AttentionChanged(null))
+                for ((id, row) in next) {
+                    val old = known[id]
+                    if (old == null) {
+                        // Archived rows are kept in the snapshot only to tell archiving apart from
+                        // deletion. A thread first seen archived is not announced as newly created;
+                        // its later unarchive emits SessionArchiveChanged for the snapshot refresh.
+                        if (!row.session.isArchived) publish(OpenCodeServerEvent.SessionCreated(id, null))
+                    } else {
+                        if (old.session.serverTitle != row.session.serverTitle) {
+                            publish(OpenCodeServerEvent.SessionRenamed(id, row.session.title))
+                        }
+                        if (old.session.directory != row.session.directory) {
+                            publish(OpenCodeServerEvent.SessionMoved(id, row.session.directory))
+                        }
+                        if (old.session.isArchived != row.session.isArchived) {
+                            publish(OpenCodeServerEvent.SessionArchiveChanged(id, row.session.isArchived))
+                        }
+                        if (old.active != row.active) {
+                            publish(
+                                if (row.active) OpenCodeServerEvent.ExecutionStarted(id)
+                                else OpenCodeServerEvent.ExecutionEnded(id),
+                            )
+                        }
                     }
-                    if (old.session.directory != row.session.directory) {
-                        emit(OpenCodeServerEvent.SessionMoved(id, row.session.directory))
-                    }
-                    if (old.session.isArchived != row.session.isArchived) {
-                        emit(OpenCodeServerEvent.SessionArchiveChanged(id, row.session.isArchived))
-                    }
-                    if (old.active != row.active) {
-                        emit(
-                            if (row.active) OpenCodeServerEvent.ExecutionStarted(id)
-                            else OpenCodeServerEvent.ExecutionEnded(id),
-                        )
+                    val newlyVisible = old == null && !row.session.isArchived
+                    if (newlyVisible || (old != null && (row.active || old.session.updatedAt != row.session.updatedAt))) {
+                        publish(OpenCodeServerEvent.MessageInvalidated(id))
                     }
                 }
-                val newlyVisible = old == null && !row.session.isArchived
-                if (newlyVisible || (old != null && (row.active || old.session.updatedAt != row.session.updatedAt))) {
-                    emit(OpenCodeServerEvent.MessageInvalidated(id))
-                }
+                for (id in known.keys - next.keys) publish(OpenCodeServerEvent.SessionDeleted(id))
+                previous = next
+                cursor = nextCursor
             }
-            for (id in known.keys - next.keys) emit(OpenCodeServerEvent.SessionDeleted(id))
-            previous = next
-            cursor = nextCursor
+        } finally {
+            unregisterLiveEvents()
+            livePump.cancel()
+            liveUpdates.close()
         }
     }
 
@@ -1413,6 +1449,12 @@ object CodexPlusAdapter {
 
     private suspend fun readThreadView(server: OpenCodeServer, sessionID: String): ThreadView {
         val key = sessionKey(server, sessionID)
+        if (liveEnabled(server)) {
+            readLiveThreadView(server, sessionID, key)?.let { return it }
+        }
+        if (server.persistenceID in unsupportedLiveServers) {
+            return readThreadViewFull(server, sessionID, key, unusableStream = true)
+        }
         val baseline = synchronized(threadSyncLock) { threadSyncBaselines[key] }
         val stream = readCodexPlusThreadFrame(server, sessionID, baseline)
         val streamed = stream.accepted
@@ -1422,6 +1464,20 @@ object CodexPlusAdapter {
         }
         // The stream could not deliver a validated frame: read the full view.
         if (stream.unusable) synchronized(threadSyncLock) { threadSyncBaselines.remove(key) }
+        return readThreadViewFull(server, sessionID, key, stream.unusable)
+    }
+
+    /**
+     * Reads a full thread view and reseeds (or clears) the held baseline. This is also the
+     * fallback after a persistent stream is unsupported or times out, so no resume cursor from the
+     * previous in-memory view survives a full refresh.
+     */
+    private suspend fun readThreadViewFull(
+        server: OpenCodeServer,
+        sessionID: String,
+        key: String,
+        unusableStream: Boolean,
+    ): ThreadView {
         val data = codexPlusRequest(
             server,
             "GET",
@@ -1436,12 +1492,136 @@ object CodexPlusAdapter {
         synchronized(threadSyncLock) {
             when {
                 seeded != null -> threadSyncBaselines[key] = seeded
-                stream.unusable -> threadSyncBaselines.remove(key)
+                unusableStream -> threadSyncBaselines.remove(key)
                 // Transient stream failure: keep the old baseline; the server re-validates `have`
                 // and answers a mismatch with a full view instead of merging.
             }
         }
         return projectThreadView(data, sessionID, "get", key)
+    }
+
+    private suspend fun readLiveThreadView(server: OpenCodeServer, sessionID: String, key: String): ThreadView? {
+        val live = ensureLiveThread(server, sessionID)
+        live.authError()?.let { error ->
+            removeLiveThread(server, sessionID, live)
+            throw error
+        }
+        if (live.isUnsupported()) {
+            unsupportedLiveServers.add(server.persistenceID)
+            removeLiveThread(server, sessionID, live)
+            return null
+        }
+        live.latestAccepted()?.let { accepted ->
+            return projectThreadView(accepted.data, sessionID, "stream-live", key)
+        }
+        return when (val first = live.awaitFirst(60.seconds)) {
+            is CodexPlusLiveWait.Accepted ->
+                projectThreadView(first.accepted.data, sessionID, "stream-live", key)
+            is CodexPlusLiveWait.Auth -> {
+                removeLiveThread(server, sessionID, live)
+                throw first.error
+            }
+            CodexPlusLiveWait.Unsupported -> {
+                unsupportedLiveServers.add(server.persistenceID)
+                removeLiveThread(server, sessionID, live)
+                null
+            }
+            CodexPlusLiveWait.TimedOut -> {
+                removeLiveThread(server, sessionID, live)
+                null
+            }
+        }
+    }
+
+    private fun liveEnabled(server: OpenCodeServer): Boolean {
+        if (server.persistenceID in unsupportedLiveServers) return false
+        return synchronized(liveThreadLock) {
+            (liveEventSubscribers[server.persistenceID] ?: 0) > 0
+        }
+    }
+
+    private fun ensureLiveThread(server: OpenCodeServer, sessionID: String): CodexPlusThreadLive {
+        val serverID = server.persistenceID
+        synchronized(liveThreadLock) {
+            val current = liveByServer[serverID]
+            if (current != null && current.sessionID == sessionID) return current
+            if (current != null) {
+                liveByServer.remove(serverID, current)
+                synchronized(threadSyncLock) {
+                    threadSyncBaselines.remove("${serverID}|${current.sessionID}")
+                }
+                current.close()
+            }
+            val key = sessionKey(server, sessionID)
+            val initial = synchronized(threadSyncLock) { threadSyncBaselines[key] }
+            val live = CodexPlusThreadLive(
+                server = server,
+                sessionID = sessionID,
+                initialBaseline = initial,
+                context = DependencyValues.current.asContextElement(),
+                onAccepted = { accepted ->
+                    synchronized(threadSyncLock) { threadSyncBaselines[key] = accepted.baseline }
+                    notifyLiveInvalidated(serverID, sessionID)
+                },
+                onAuthError = { notifyLiveInvalidated(serverID, sessionID) },
+                onUnsupported = { notifyLiveInvalidated(serverID, sessionID) },
+            )
+            liveByServer[serverID] = live
+            live.start()
+            return live
+        }
+    }
+
+    private fun removeLiveThread(server: OpenCodeServer, sessionID: String, live: CodexPlusThreadLive) {
+        synchronized(liveThreadLock) {
+            if (liveByServer[server.persistenceID] === live) liveByServer.remove(server.persistenceID)
+        }
+        synchronized(threadSyncLock) {
+            threadSyncBaselines.remove(sessionKey(server, sessionID))
+        }
+        live.close()
+    }
+
+    private fun stopLiveThread(serverID: String) {
+        val live = synchronized(liveThreadLock) { liveByServer.remove(serverID) } ?: return
+        synchronized(threadSyncLock) {
+            threadSyncBaselines.remove("${serverID}|${live.sessionID}")
+        }
+        live.close()
+    }
+
+    private fun notifyLiveInvalidated(serverID: String, sessionID: String) {
+        liveInvalidationListeners[serverID]?.forEach { listener ->
+            runCatching { listener(sessionID) }
+        }
+    }
+
+    private fun registerLiveEvents(
+        serverID: String,
+        listener: (String) -> Unit,
+    ): () -> Unit {
+        val listeners = liveInvalidationListeners.computeIfAbsent(serverID) { CopyOnWriteArrayList() }
+        listeners.add(listener)
+        synchronized(liveThreadLock) {
+            val previous = liveEventSubscribers[serverID] ?: 0
+            if (previous == 0) unsupportedLiveServers.remove(serverID)
+            liveEventSubscribers[serverID] = previous + 1
+        }
+        return {
+            listeners.remove(listener)
+            if (listeners.isEmpty()) liveInvalidationListeners.remove(serverID, listeners)
+            val shouldStop = synchronized(liveThreadLock) {
+                val remaining = (liveEventSubscribers[serverID] ?: 1) - 1
+                if (remaining <= 0) {
+                    liveEventSubscribers.remove(serverID)
+                    true
+                } else {
+                    liveEventSubscribers[serverID] = remaining
+                    false
+                }
+            }
+            if (shouldStop) stopLiveThread(serverID)
+        }
     }
 
     /**

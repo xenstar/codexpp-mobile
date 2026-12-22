@@ -28,6 +28,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -179,7 +180,7 @@ private fun JsonObject.string(name: String): String? =
 private fun safeRemoteMessage(raw: String?): String? =
     raw?.trim()?.replace(Regex("\\s+"), " ")?.take(240)?.ifEmpty { null }
 
-private fun codexPlusStatusError(status: Int, retryAfter: String?, envelopeError: String?): OpenCodeClientError {
+internal fun codexPlusStatusError(status: Int, retryAfter: String?, envelopeError: String?): OpenCodeClientError {
     val message = when (status) {
         401 -> localized(R.string.server_error_credentials_rejected)
         403 -> safeRemoteMessage(envelopeError) ?: "This phone's Codex++ pairing does not allow that action."
@@ -281,7 +282,7 @@ internal const val MAX_CODEX_PLUS_IMAGE_BYTES = 20L * 1024 * 1024
  * Installs a leaf-certificate pin from the pairing link without touching the process-wide TLS
  * verifier. The verifier accepts a session only when that same pinned leaf is present.
  */
-private fun OkHttpClient.withCodexPlusPin(server: OpenCodeServer): OkHttpClient {
+internal fun OkHttpClient.withCodexPlusPin(server: OpenCodeServer): OkHttpClient {
     // Only the address the link scoped the pin to may use it; public tunnel hosts keep the
     // system trust store and standard hostname verification.
     val pin = server.certificatePinFor(server.url)?.let(::normalizeCodexPlusFingerprint) ?: return this
@@ -362,6 +363,30 @@ internal data class CodexPlusThreadStreamOutcome(
     }
 }
 
+/**
+ * Builds the Codex++ thread WebSocket URL. A held baseline with a sequence and cursor resumes from
+ * that point (`have`, `resume`, `lastSeq`); a first connect, or one after discarding an unusable
+ * baseline, asks the server to attach a fresh cursor (`resume=1`).
+ */
+internal fun codexPlusThreadStreamUrl(
+    target: OpenCodeServer,
+    sessionID: String,
+    baseline: CodexPlusThreadSync.Baseline?,
+): HttpUrl? = target.endpoint(
+    "/api/threads/$sessionID/stream",
+    buildList {
+        add("sync" to "1")
+        baseline?.prefix?.takeIf { it.isNotEmpty() }?.let { add("have" to it) }
+        val resumeCursor = baseline?.cursor
+        if (baseline != null && baseline.seq > 0 && resumeCursor != null) {
+            add("resume" to resumeCursor)
+            add("lastSeq" to baseline.seq.toString())
+        } else {
+            add("resume" to "1")
+        }
+    },
+)
+
 internal suspend fun readCodexPlusThreadFrame(
     server: OpenCodeServer,
     sessionID: String,
@@ -370,23 +395,8 @@ internal suspend fun readCodexPlusThreadFrame(
 ): CodexPlusThreadStreamOutcome {
     val link = dependency(ServerLinkClient)
     val target = link.route(server)
-    val url = target.endpoint(
-        "/api/threads/$sessionID/stream",
-        buildList {
-            add("sync" to "1")
-            baseline?.prefix?.takeIf { it.isNotEmpty() }?.let { add("have" to it) }
-            val held = baseline
-            val resumeCursor = held?.cursor
-            if (held != null && held.seq > 0 && resumeCursor != null) {
-                // Reconnect: the last acknowledged frame's opaque cursor and sequence.
-                add("resume" to resumeCursor)
-                add("lastSeq" to held.seq.toString())
-            } else {
-                // First subscribe (or no cursor yet): ask the server to attach cursors to frames.
-                add("resume" to "1")
-            }
-        },
-    ) ?: throw OpenCodeClientError(localized(R.string.server_error_invalid_url))
+    val url = codexPlusThreadStreamUrl(target, sessionID, baseline)
+        ?: throw OpenCodeClientError(localized(R.string.server_error_invalid_url))
     val builder = Request.Builder().url(url).get()
     target.authorize(builder)
     val request = builder.build()

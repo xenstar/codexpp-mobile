@@ -63,6 +63,7 @@ This summary is based on existing unit tests, mock servers, emulator checks, and
 | Pairing, manual server entry, connection | Implemented and exercised in mock/emulator paths; full real-device matrix is incomplete |
 | Thread list and opening a thread | Implemented and covered by mock/emulator tests; desktop rename, archive, and unarchive now sync through the foreground `/api/changes` poll (no `idle=1`, 20 s timeout) |
 | History, restart, reconnect recovery | Multi-batch cursor paging and resumable thread-view frames are mock-tested against the v2.9.16 protocol; view reads and streams wait up to 60 s and failures log method, path, duration, status, and server error text or exception type; real long-thread validation is still pending |
+| Live updates for an open thread | While the event stream is active, each open thread keeps one `sync=1` WebSocket with per-frame ack, a ~10 s heartbeat, reconnect after 25 s without a downstream frame, and `have`/`resume`/`lastSeq` resume; older desktops or failed upgrades fall back to HTTP; real desktop and network-switch validation is still pending |
 | Sending, streaming, stop | HTTP 200 from the send request counts as delivery immediately; a delayed desktop echo is matched to the phone's message id and never replayed; only ambiguous transport failures read back. Mock-tested; real desktop send/echo validation is still pending |
 | Transcript items: tools, search, model change, compaction, images, turn status | `commandExecution`/`fileChange` cards, `webSearch`, `modelChanged`, `contextCompaction`, answered `userInputResponse`, local/inline images (deduped, fetched with `Authorization: Bearer`, 20 MiB cap matching the desktop), external/unsupported images shown unavailable, and interrupted/failed turn notices are mock-tested; unknown future item types are ignored; real desktop rendering is pending |
 | Queue: edit, steer, delete, reorder | Reading the queue and adding a queued message work; start/update/delete/reorder require full control and are refused before any request otherwise; mock-tested only |
@@ -76,9 +77,9 @@ This summary is based on existing unit tests, mock servers, emulator checks, and
 | OpenTunnel, Cloudflare remote access | Pairing `cf` parsing and per-address TLS policy (system CA for public hosts, `fp` only for LAN/tailnet) are implemented and mock-tested; real-device validation is pending |
 | UI smoothness | Still slower than the official OpenCode app; no matching on-device benchmark yet |
 
-Not included yet: **a persistent WebSocket per open thread** (tracked as CPM-22) — each view read opens a resumable WebSocket once and closes, and live updates rely on the foreground `/api/changes` poll. Assistant-message Markdown local images and async `agentMessage` questions are also follow-ups from the maintainer's round-2 review. A session created from the phone keeps the desktop's default title until the desktop renames it. See [STATUS.en.md](STATUS.en.md).
+Background `idle=1` subscription remains out of first-beta scope; foreground open-thread updates now use one persistent `sync=1` WebSocket per thread, with real-device validation still pending. Assistant-message Markdown local images and async `agentMessage` questions are also follow-ups from the maintainer's round-2 review. A session created from the phone keeps the desktop's default title until the desktop renames it. See [STATUS.en.md](STATUS.en.md).
 
-The immediate priorities are: **real-device validation of the round-1 fixes (sending, item rendering, long-thread loading, title/archive sync, queue), a persistent per-thread stream, running-state sync, agent/model selection, and UI smoothness.**
+The immediate priorities are: **real-device validation of the round-1 fixes (sending, item rendering, long-thread loading, title/archive sync, queue), real-device validation of the persistent stream, running-state sync, agent/model selection, and UI smoothness.**
 
 ## Download the test APK
 
