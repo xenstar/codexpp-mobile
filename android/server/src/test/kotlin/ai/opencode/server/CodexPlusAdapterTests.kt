@@ -662,6 +662,8 @@ class CodexPlusAdapterTests {
         fun items() = """[{"id":"q-old","text":"Old","editable":true}${if (added) """,{"id":"q-new","text":"Later","editable":true}""" else ""}]"""
         val fixture = WireFixture { request ->
             when (request.route) {
+                "GET /api/threads/t1" ->
+                    Reply.Json(200, """{"ok":true,"data":{"threadId":"t1","cwd":"/work/app","turns":[]}}""")
                 "GET /api/threads/t1/queue" -> Reply.Json(200, """{"ok":true,"data":{"items":${items()}}}""")
                 "POST /api/threads/t1/queue" -> {
                     added = true
@@ -679,7 +681,7 @@ class CodexPlusAdapterTests {
             assertEquals("add", sent.json().getValue("action").toString().trim('"'))
             assertTrue(sent.bodyText, sent.bodyText.contains("Later"))
             assertEquals(
-                listOf("GET /api/threads/t1/queue", "POST /api/threads/t1/queue"),
+                listOf("GET /api/threads/t1/queue", "GET /api/threads/t1", "POST /api/threads/t1/queue"),
                 fixture.httpRequests.map { it.route },
             )
         } finally {
@@ -875,6 +877,8 @@ class CodexPlusAdapterTests {
         fun items() = if (added) """[{"id":"q-new","text":"Later","editable":true}]""" else "[]"
         val fixture = WireFixture { request ->
             when (request.route) {
+                "GET /api/threads/t1" ->
+                    Reply.Json(200, """{"ok":true,"data":{"threadId":"t1","cwd":"/work/app","turns":[]}}""")
                 "GET /api/threads/t1/queue" -> Reply.Json(200, """{"ok":true,"data":{"items":${items()}}}""")
                 "POST /api/threads/t1/queue" -> {
                     added = true
@@ -887,7 +891,12 @@ class CodexPlusAdapterTests {
             val id = OpenCodeClient.liveValue.sendDeliveredPrompt(codex(fixture), "t1", "Later", OpenCodeDelivery.Queue)
             assertEquals("q-new", id)
             assertEquals(
-                listOf("GET /api/threads/t1/queue", "POST /api/threads/t1/queue", "GET /api/threads/t1/queue"),
+                listOf(
+                    "GET /api/threads/t1/queue",
+                    "GET /api/threads/t1",
+                    "POST /api/threads/t1/queue",
+                    "GET /api/threads/t1/queue",
+                ),
                 fixture.httpRequests.map { it.route },
             )
         } finally {
@@ -899,6 +908,8 @@ class CodexPlusAdapterTests {
     fun anAmbiguousQueueAddThatCannotBeConfirmedFailsClosed() = runTest {
         val fixture = WireFixture { request ->
             when (request.route) {
+                "GET /api/threads/t1" ->
+                    Reply.Json(200, """{"ok":true,"data":{"threadId":"t1","cwd":"/work/app","turns":[]}}""")
                 "GET /api/threads/t1/queue" -> Reply.Json(200, """{"ok":true,"data":{"items":[]}}""")
                 "POST /api/threads/t1/queue" -> Reply.Failure(UrlErrorCode.TIMED_OUT)
                 else -> Reply.status(404)
@@ -910,7 +921,12 @@ class CodexPlusAdapterTests {
             }
             assertEquals(409, error.statusCode)
             assertEquals(
-                listOf("GET /api/threads/t1/queue", "POST /api/threads/t1/queue", "GET /api/threads/t1/queue"),
+                listOf(
+                    "GET /api/threads/t1/queue",
+                    "GET /api/threads/t1",
+                    "POST /api/threads/t1/queue",
+                    "GET /api/threads/t1/queue",
+                ),
                 fixture.httpRequests.map { it.route },
             )
         } finally {
@@ -923,6 +939,8 @@ class CodexPlusAdapterTests {
         var added = false
         val fixture = WireFixture { request ->
             when (request.route) {
+                "GET /api/threads/t1" ->
+                    Reply.Json(200, """{"ok":true,"data":{"threadId":"t1","cwd":"/work/app","turns":[]}}""")
                 "GET /api/threads/t1/queue" ->
                     Reply.Json(
                         200,
@@ -948,7 +966,7 @@ class CodexPlusAdapterTests {
             )
             assertEquals("q-new", id)
             assertEquals(
-                listOf("GET /api/threads/t1/queue", "POST /api/threads/t1/queue"),
+                listOf("GET /api/threads/t1/queue", "GET /api/threads/t1", "POST /api/threads/t1/queue"),
                 fixture.httpRequests.map { it.route },
             )
             val sent = fixture.httpRequests.last()
@@ -961,9 +979,11 @@ class CodexPlusAdapterTests {
     }
 
     @Test
-    fun anUnconfirmedQueuedDeliveredPromptFailsWithoutResubmitting() = runTest {
+    fun aQueuedDeliveredPromptAcceptedWith200ReportsAPhoneIdWithoutResubmitting() = runTest {
         val fixture = WireFixture { request ->
             when (request.route) {
+                "GET /api/threads/t1" ->
+                    Reply.Json(200, """{"ok":true,"data":{"threadId":"t1","cwd":"/work/app","turns":[]}}""")
                 "POST /api/threads/t1/queue" ->
                     Reply.Json(200, """{"ok":true,"data":{"items":[]}}""")
                 "GET /api/threads/t1/queue" ->
@@ -972,15 +992,14 @@ class CodexPlusAdapterTests {
             }
         }
         try {
-            val error = expectClientError {
-                OpenCodeClient.liveValue.sendDeliveredPrompt(
-                    codex(fixture), "t1", "Later", OpenCodeDelivery.Queue,
-                )
-            }
-            assertEquals(409, error.statusCode)
+            val id = OpenCodeClient.liveValue.sendDeliveredPrompt(
+                codex(fixture), "t1", "Later", OpenCodeDelivery.Queue,
+            )
+            assertTrue(id, id.startsWith("codexpp-"))
             assertEquals(
                 listOf(
                     "GET /api/threads/t1/queue",
+                    "GET /api/threads/t1",
                     "POST /api/threads/t1/queue",
                     "GET /api/threads/t1/queue",
                 ),
@@ -992,26 +1011,34 @@ class CodexPlusAdapterTests {
     }
 
     @Test
-    fun anIdenticalPromptAlreadyQueuedCannotConfirmANewOneThatStartedImmediately() = runTest {
+    fun anIdenticalOldQueueRowIsNotAliasedToAnAcceptedAdd() = runTest {
         val queueWithOldPrompt = """{"ok":true,"data":{"items":[{"id":"q-old","text":"Later","editable":true}]}}"""
         val fixture = WireFixture { request ->
             when (request.route) {
+                "GET /api/threads/t1" ->
+                    Reply.Json(
+                        200,
+                        """{"ok":true,"data":{"threadId":"t1","cwd":"/work/app","turns":[{"turnId":"turn-1","items":[{"id":"u-old","type":"userMessage","text":"Old"}]}]}}""",
+                    )
                 "GET /api/threads/t1/queue" -> Reply.Json(200, queueWithOldPrompt)
                 "POST /api/threads/t1/queue" -> Reply.Json(200, queueWithOldPrompt)
                 else -> Reply.status(404)
             }
         }
         try {
-            val error = expectClientError {
-                OpenCodeClient.liveValue.sendDeliveredPrompt(
-                    codex(fixture), "t1", "Later", OpenCodeDelivery.Queue,
-                )
-            }
-            assertEquals(409, error.statusCode)
+            val server = codex(fixture)
+            val id = OpenCodeClient.liveValue.sendDeliveredPrompt(
+                server, "t1", "Later", OpenCodeDelivery.Queue,
+            )
+            assertTrue(id, id.startsWith("codexpp-"))
+            val pending = OpenCodeClient.liveValue.pendingInputs(server, "t1")
+            assertEquals(listOf("q-old"), pending.map { it.id })
             assertEquals(
                 listOf(
                     "GET /api/threads/t1/queue",
+                    "GET /api/threads/t1",
                     "POST /api/threads/t1/queue",
+                    "GET /api/threads/t1/queue",
                     "GET /api/threads/t1/queue",
                 ),
                 fixture.httpRequests.map { it.route },

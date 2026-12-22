@@ -280,7 +280,8 @@ data class OpenCodeServer(
     fun codexPlusAllows(required: String): Boolean {
         if (!isCodexPlus) return true
         val order = listOf("view", "message", "full")
-        val have = order.indexOf(codexPlusRole?.lowercase()).let { if (it < 0) 0 else it }
+        // The desktop can change the role after pairing; the adapter keeps the latest known role.
+        val have = order.indexOf(ai.opencode.server.codexpp.CodexPlusRoleCache.effective(this)?.lowercase()).let { if (it < 0) 0 else it }
         val need = order.indexOf(required.lowercase()).let { if (it < 0) 0 else it }
         return have >= need
     }

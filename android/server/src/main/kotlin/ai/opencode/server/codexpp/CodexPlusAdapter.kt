@@ -161,8 +161,18 @@ object CodexPlusAdapter {
         return synchronized(promptAliasLock) { promptAliases["$key|$rawID"] } ?: rawID
     }
 
-    /** A prompt the desktop accepted with HTTP 200 whose recorded user item has not been seen yet. */
-    private data class PendingPromptAlias(val text: String, val phoneID: String)
+    /**
+     * A prompt the desktop accepted with HTTP 200 whose recorded user item has not been seen yet.
+     * [previousIDs] are the user items that already existed before the send: only a newly appeared
+     * item may take this alias, so an older identical prompt ("继续") keeps its own id.
+     */
+    private data class PendingPromptAlias(
+        val text: String,
+        val phoneID: String,
+        val previousMessageIDs: Set<String>,
+        /** Queue rows already present before a Queue add; null for a direct prompt send. */
+        val previousQueueIDs: Set<String>? = null,
+    )
 
     /**
      * HTTP 200 means the prompt was delivered even though the desktop's user item can show up
@@ -172,10 +182,51 @@ object CodexPlusAdapter {
     private val pendingPromptAliases = ConcurrentHashMap<String, ArrayDeque<PendingPromptAlias>>()
     private val pendingPromptLock = Any()
 
-    private fun rememberPendingPromptAlias(key: String, text: String, phoneID: String) {
+    /**
+     * Reverse of a queue id alias: the desktop queue row id for the phone's own id. Queue
+     * mutations need the desktop id, which `pendingInputs` no longer exposes once the alias applied.
+     */
+    private val queueIDByPromptID = object : LinkedHashMap<String, String>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > PROMPT_ALIAS_LIMIT
+    }
+    private val queueIDLock = Any()
+
+    private fun rememberQueueAlias(key: String, queueID: String, promptID: String) {
+        if (queueID == promptID) return
+        rememberPromptAlias(key, queueID, promptID)
+        synchronized(queueIDLock) { queueIDByPromptID["$key|$promptID"] = queueID }
+    }
+
+    private fun queueIDFor(key: String, promptID: String): String =
+        synchronized(queueIDLock) { queueIDByPromptID["$key|$promptID"] } ?: promptID
+
+    /**
+     * Matches a new queue row against a 200-accepted add on the same text, without consuming the
+     * alias: the transcript echo may still arrive with another id.
+     */
+    private fun aliasQueueRowFromPending(key: String, rawID: String, text: String): String? {
+        val normalized = text.trim()
+        synchronized(pendingPromptLock) {
+            val match = pendingPromptAliases[key]?.lastOrNull {
+                it.text == normalized && it.previousQueueIDs != null && rawID !in it.previousQueueIDs
+            }
+                ?: return null
+            rememberQueueAlias(key, rawID, match.phoneID)
+            return match.phoneID
+        }
+    }
+
+    private fun rememberPendingPromptAlias(
+        key: String,
+        text: String,
+        phoneID: String,
+        previousMessageIDs: Set<String>,
+        previousQueueIDs: Set<String>? = null,
+    ) {
         synchronized(pendingPromptLock) {
             val queue = pendingPromptAliases.getOrPut(key) { ArrayDeque() }
-            queue.addLast(PendingPromptAlias(text.trim(), phoneID))
+            queue.addLast(PendingPromptAlias(text.trim(), phoneID, previousMessageIDs, previousQueueIDs))
             while (queue.size > PENDING_PROMPT_ALIAS_LIMIT) queue.removeFirst()
         }
     }
@@ -184,7 +235,8 @@ object CodexPlusAdapter {
         val normalized = text.trim()
         synchronized(pendingPromptLock) {
             val queue = pendingPromptAliases[key] ?: return null
-            val index = queue.indexOfFirst { it.text == normalized }
+            // Newest matching send first; an item that already existed before that send never matches.
+            val index = queue.indexOfLast { it.text == normalized && rawID !in it.previousMessageIDs }
             if (index < 0) return null
             val match = queue.removeAt(index)
             if (queue.isEmpty()) pendingPromptAliases.remove(key)
@@ -278,7 +330,7 @@ object CodexPlusAdapter {
             // A new pairing credential must never reuse stream baselines from a previous one.
             synchronized(threadSyncLock) { threadSyncBaselines.clear() }
             val pinned = link.pinnedOrigins.filter { it in link.redeemOrigins }
-            return OpenCodeServer(
+            val paired = OpenCodeServer(
                 url = origin,
                 username = "opencode",
                 password = token,
@@ -291,6 +343,8 @@ object CodexPlusAdapter {
                 pinnedURLs = pinned,
                 codexPlusRole = role,
             )
+            CodexPlusRoleCache.remember(paired, role)
+            return paired
         }
         throw failures.lastOrNull() ?: OpenCodeClientError("No Codex++ address in the pairing link answered.")
     }
@@ -397,6 +451,12 @@ object CodexPlusAdapter {
                     continue
                 }
                 for ((index, raw) in turn.items.withIndex()) {
+                    if (raw.fieldString("type") in USER_MESSAGE_TYPES) {
+                        val rawID = raw.fieldString("id")?.takeIf { it.isNotEmpty() } ?: "${turn.id}:item:$index"
+                        // A 200-accepted prompt whose echo has not been aliased yet must be found here
+                        // too; comparing itemID() first would return 404 before the alias applies.
+                        consumePendingPromptAlias(key, rawID, raw.fieldString("text") ?: userText(raw))
+                    }
                     if (itemID(turn, index, raw, key) == messageID) found += transcriptItems(turn, index to raw, key = key)
                 }
             }
@@ -527,10 +587,11 @@ object CodexPlusAdapter {
 
     suspend fun createSession(server: OpenCodeServer, directory: String, id: String?): OpenCodeSession {
         requireRole(server, "message")
+        // No explicit name: the desktop titles the thread from its first message (and lets Codex
+        // refine it later). A fixed name would be kept as a user-chosen title forever.
         val body = JsonObject(
             mapOf(
                 "cwd" to JsonPrimitive(directory),
-                "name" to JsonPrimitive("New session"),
                 "text" to JsonPrimitive(""),
             ),
         )
@@ -580,7 +641,9 @@ object CodexPlusAdapter {
      */
     suspend fun primaryAgents(server: OpenCodeServer, directory: String?): List<OpenCodeAutocompleteAgent> {
         if (!server.codexPlusAllows("full")) {
-            AppLog.network.info { "codex++ agents: role ${server.codexPlusRole ?: "-"} cannot change settings" }
+            AppLog.network.info {
+                "codex++ agents: role ${CodexPlusRoleCache.effective(server) ?: "-"} cannot change settings"
+            }
             return emptyList()
         }
         val anchor = anchorSessionID(server, directory)
@@ -708,7 +771,7 @@ object CodexPlusAdapter {
         }
         if (delivery == OpenCodeDelivery.Queue) {
             // Non-Full pairings may only add to the desktop queue (POST /api/threads/{id}/queue).
-            enqueueText(server, sessionID, text)
+            enqueueText(server, sessionID, text, phoneID = messageID)
         } else {
             sendTextConfirmed(server, sessionID, text, messageID)
         }
@@ -721,7 +784,7 @@ object CodexPlusAdapter {
         delivery: OpenCodeDelivery?,
     ): String {
         requireRole(server, "message")
-        if (delivery == OpenCodeDelivery.Queue) return enqueueText(server, sessionID, text)
+        if (delivery == OpenCodeDelivery.Queue) return enqueueText(server, sessionID, text, phoneID = null)
         return sendTextConfirmed(server, sessionID, text, phoneMessageID = null)
     }
 
@@ -734,7 +797,7 @@ object CodexPlusAdapter {
         server: OpenCodeServer,
         sessionIDs: List<String>,
     ): OpenCodePendingRequests {
-        if (server.codexPlusRole != "full") return OpenCodePendingRequests(emptyList())
+        if (!server.codexPlusAllows("full")) return OpenCodePendingRequests(emptyList())
         val permissions = mutableListOf<OpenCodePermissionRequest>()
         for (sessionID in sessionIDs.distinct()) {
             for (raw in requestThreadView(server, sessionID).requests) {
@@ -755,7 +818,7 @@ object CodexPlusAdapter {
         roots: List<OpenCodeSession>,
         directories: List<String>,
     ): Set<String> {
-        if (server.codexPlusRole != "full") return emptySet()
+        if (!server.codexPlusAllows("full")) return emptySet()
         val hot = directories.toSet()
         val candidates = roots
             .filter { it.directory.isNotEmpty() && it.directory in hot }
@@ -898,7 +961,8 @@ object CodexPlusAdapter {
         return primitive.content.takeIf { it.isNotEmpty() }
     }
 
-    private suspend fun enqueueText(server: OpenCodeServer, sessionID: String, text: String): String {
+    private suspend fun enqueueText(server: OpenCodeServer, sessionID: String, text: String, phoneID: String?): String {
+        val key = sessionKey(server, sessionID)
         // Record what was already waiting before the add. Text alone cannot identify the new row:
         // an identical prompt may already be queued, and this add may start before we read it.
         val before = codexPlusRequest(
@@ -910,6 +974,10 @@ object CodexPlusAdapter {
         val previousIDs = before.arrayField("items").mapNotNull { element ->
             (element as? JsonObject)?.fieldString("id")?.takeIf { it.isNotEmpty() }
         }.toSet()
+        // User items that already exist before this send: a queue add can start at once, and its
+        // echo must only ever alias a newly appeared item.
+        val previousMessageIDs = userMessageIDs(readThreadSnapshot(server, sessionID), key)
+        var queuedID: String? = null
         val data: JsonObject? = try {
             codexPlusRequest(
                 server = server,
@@ -924,15 +992,23 @@ object CodexPlusAdapter {
             // The add may have been applied even though its answer never arrived. One read
             // settles it; otherwise fail closed so no automatic retry can queue it twice.
             if (!error.mayHaveReachedServer) throw error
-            findNewQueuedID(readQueueItems(server, sessionID).orEmpty(), text, previousIDs)?.let { return it }
-            throw queuedPromptUnconfirmed()
+            queuedID = findNewQueuedID(readQueueItems(server, sessionID).orEmpty(), text, previousIDs)
+            if (queuedID == null) throw queuedPromptUnconfirmed()
+            null
         }
-        findNewQueuedID(data?.arrayField("items").orEmpty(), text, previousIDs)?.let { return it }
-
-        // A queue add can start immediately, so an empty post-mutation list is not enough to
-        // conclude failure. Re-read once before reporting that acceptance was unconfirmed.
-        findNewQueuedID(readQueueItems(server, sessionID).orEmpty(), text, previousIDs)?.let { return it }
-        throw queuedPromptUnconfirmed()
+        // HTTP 200 means the desktop accepted the add. Its response can omit the row when the
+        // prompt started at once, so absence from `items` is not a failure; one re-read only
+        // tries to learn the desktop queue id.
+        if (queuedID == null) {
+            queuedID = findNewQueuedID(data?.arrayField("items").orEmpty(), text, previousIDs)
+                ?: findNewQueuedID(readQueueItems(server, sessionID).orEmpty(), text, previousIDs)
+        }
+        val canonical = phoneID?.takeIf { it.isNotBlank() } ?: queuedID ?: "codexpp-${UUID.randomUUID()}"
+        queuedID?.let { rememberQueueAlias(key, it, canonical) }
+        // The echo may carry the queue id or another desktop id; alias it only to a user item that
+        // appears after this send.
+        rememberPendingPromptAlias(key, text, canonical, previousMessageIDs, previousIDs)
+        return canonical
     }
 
     /** The queue rows, or null when that read failed: confirmation then stays unconfirmed. */
@@ -990,7 +1066,7 @@ object CodexPlusAdapter {
             // HTTP 200 is delivery. The desktop's user item may become visible later; the pending
             // alias renames its first matching echo to the phone's id without blocking the send.
             val phoneID = phoneMessageID?.takeIf { it.isNotBlank() } ?: "codexpp-${UUID.randomUUID()}"
-            rememberPendingPromptAlias(key, text, phoneID)
+            rememberPendingPromptAlias(key, text, phoneID, previousIDs)
             return phoneID
         }
         // Ambiguous transport failure: the POST may have been applied. Poll only the read side;
@@ -1077,6 +1153,7 @@ object CodexPlusAdapter {
 
     /** The desktop queue rows; queued rows are all plain queued text. */
     suspend fun pendingInputs(server: OpenCodeServer, sessionID: String): List<OpenCodePendingInput> {
+        val key = sessionKey(server, sessionID)
         val data = codexPlusRequest(
             server = server,
             method = "GET",
@@ -1085,17 +1162,20 @@ object CodexPlusAdapter {
         ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ queue response.")
         return data.arrayField("items").mapNotNull { element ->
             val item = element as? JsonObject ?: return@mapNotNull null
-            val id = item.fieldString("id")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val rawID = item.fieldString("id")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val text = item.fieldString("text").orEmpty()
+            val aliased = aliasedID(key, rawID)
+            val id = if (aliased == rawID) aliasQueueRowFromPending(key, rawID, text) ?: rawID else aliased
             OpenCodePendingInput(
                 id = id,
-                text = item.fieldString("text").orEmpty(),
+                text = text,
                 delivery = OpenCodeDelivery.Queue,
             )
         }
     }
 
     suspend fun cancelPendingInput(server: OpenCodeServer, sessionID: String, inputID: String) {
-        queueMutation(server, sessionID, "delete", id = inputID)
+        queueMutation(server, sessionID, "delete", id = queueIDFor(sessionKey(server, sessionID), inputID))
     }
 
     suspend fun setPendingInputDelivery(
@@ -1107,7 +1187,7 @@ object CodexPlusAdapter {
         // The desktop queue has no per-row delivery flag: every row is already queued, so only
         // "start it now" (steer) changes anything, and that is a full-control operation.
         if (delivery == OpenCodeDelivery.Queue) return
-        queueMutation(server, sessionID, "start", id = inputID)
+        queueMutation(server, sessionID, "start", id = queueIDFor(sessionKey(server, sessionID), inputID))
     }
 
     /**
@@ -1129,16 +1209,19 @@ object CodexPlusAdapter {
         } else {
             requireFullControl(server)
         }
+        val key = sessionKey(server, sessionID)
+        val desktopID = id?.let { queueIDFor(key, it) }
+        val desktopIDs = ids?.map { queueIDFor(key, it) }
         val body = buildMap<String, JsonElement> {
             put("action", JsonPrimitive(action))
             when (action) {
                 "add" -> put("text", JsonPrimitive(text.orEmpty()))
                 "update" -> {
-                    put("id", JsonPrimitive(id.orEmpty()))
+                    put("id", JsonPrimitive(desktopID.orEmpty()))
                     put("text", JsonPrimitive(text.orEmpty()))
                 }
-                "delete", "start" -> put("id", JsonPrimitive(id.orEmpty()))
-                "reorder" -> put("ids", JsonArray((ids ?: emptyList()).map { JsonPrimitive(it) }))
+                "delete", "start" -> put("id", JsonPrimitive(desktopID.orEmpty()))
+                "reorder" -> put("ids", JsonArray((desktopIDs ?: emptyList()).map { JsonPrimitive(it) }))
             }
         }
         return codexPlusRequest(
@@ -1340,7 +1423,7 @@ object CodexPlusAdapter {
         )
     }
 
-    private fun requireRole(server: OpenCodeServer, role: String) {
+    private suspend fun requireRole(server: OpenCodeServer, role: String) {
         if (server.codexPlusAllows(role)) return
         val message = when (role) {
             "message" -> "This Codex++ pairing only allows viewing conversations."
@@ -1349,7 +1432,7 @@ object CodexPlusAdapter {
         throw OpenCodeClientError(message = message, statusCode = 403)
     }
 
-    private fun requireFullControl(server: OpenCodeServer) {
+    private suspend fun requireFullControl(server: OpenCodeServer) {
         if (server.codexPlusAllows("full")) return
         throw OpenCodeClientError(
             message = "Changing the desktop queue (start, edit, delete, reorder) requires full control. " +
@@ -1507,26 +1590,33 @@ object CodexPlusAdapter {
             throw error
         }
         if (live.isUnsupported()) {
+            AppLog.network.info { "codex++ thread read: live unsupported; using HTTP" }
             unsupportedLiveServers.add(server.persistenceID)
             removeLiveThread(server, sessionID, live)
             return null
         }
         live.latestAccepted()?.let { accepted ->
+            AppLog.network.info { "codex++ thread read: live socket cached seq=${accepted.seq}" }
             return projectThreadView(accepted.data, sessionID, "stream-live", key)
         }
         return when (val first = live.awaitFirst(60.seconds)) {
-            is CodexPlusLiveWait.Accepted ->
+            is CodexPlusLiveWait.Accepted -> {
+                AppLog.network.info { "codex++ thread read: live socket first seq=${first.accepted.seq}" }
                 projectThreadView(first.accepted.data, sessionID, "stream-live", key)
+            }
             is CodexPlusLiveWait.Auth -> {
+                AppLog.network.info { "codex++ thread read: live socket auth failed" }
                 removeLiveThread(server, sessionID, live)
                 throw first.error
             }
             CodexPlusLiveWait.Unsupported -> {
+                AppLog.network.info { "codex++ thread read: live socket unsupported; using HTTP" }
                 unsupportedLiveServers.add(server.persistenceID)
                 removeLiveThread(server, sessionID, live)
                 null
             }
             CodexPlusLiveWait.TimedOut -> {
+                AppLog.network.info { "codex++ thread read: live socket timed out; using HTTP" }
                 removeLiveThread(server, sessionID, live)
                 null
             }
@@ -1560,6 +1650,7 @@ object CodexPlusAdapter {
                 initialBaseline = initial,
                 context = DependencyValues.current.asContextElement(),
                 onAccepted = { accepted ->
+                    rememberCodexPlusRole(server, accepted.data)
                     synchronized(threadSyncLock) { threadSyncBaselines[key] = accepted.baseline }
                     notifyLiveInvalidated(serverID, sessionID)
                 },

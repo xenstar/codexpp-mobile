@@ -135,6 +135,9 @@ internal suspend fun codexPlusRequest(
             response.code,
             safeRemoteMessage(envelopeError) ?: "http_${response.code}",
         )
+        // The desktop may have tightened or widened this phone's role since the last pairing/health
+        // read. Refresh once so the next local permission check uses the new role.
+        if (response.code == 403 && path != "/api/me") refreshCodexPlusRole(server)
         throw codexPlusStatusError(
             status = response.code,
             retryAfter = response.headers["Retry-After"],
@@ -162,7 +165,9 @@ internal suspend fun codexPlusRequest(
     }
     ServerContact.shared.heard(target.persistenceID, response.url)
     link.noteAnswer(if (isConnectionProbe) null else target.persistenceID)
-    return root["data"] ?: JsonNull
+    val data = root["data"] ?: JsonNull
+    if (data is JsonObject) rememberCodexPlusRole(server, data)
+    return data
 }
 
 private fun parseObject(text: String, allowEmpty: Boolean): JsonObject? {

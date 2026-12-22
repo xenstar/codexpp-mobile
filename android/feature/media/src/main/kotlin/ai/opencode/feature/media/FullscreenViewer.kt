@@ -95,7 +95,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.media3.common.util.UnstableApi
+import ai.opencode.server.OpenCodeClientError
 import ai.opencode.server.OpenCodeServer
+import ai.opencode.server.codexpp.CodexPlusAdapter
 import ai.opencode.server.model.AgentFileReference.Kind
 import androidx.compose.runtime.staticCompositionLocalOf
 import java.io.File
@@ -379,8 +381,13 @@ class FullscreenViewerFeature(
             val index = state.activePageIndex(action.pageID)
             if (index < 0) Reduced(state) else {
                 val page = state.preview.pages[index]
-                Reduced(state.withPage(index, page.copy(image = action.image ?: page.image,
-                    isUnavailable = action.unavailable, loadFailed = action.image == null && !action.unavailable)))
+                Reduced(state.withPage(index, page.copy(
+                    image = action.image ?: page.image.takeUnless { page.codexPlusPath != null },
+                    isUnavailable = action.unavailable,
+                    loadFailed = action.image == null && !action.unavailable,
+                    hasDecodedCodexPlusOriginal = page.codexPlusPath != null && action.image != null,
+                    placeholderSize = if (action.image != null) null else page.placeholderSize,
+                )))
             }
         }
 
@@ -412,7 +419,9 @@ class FullscreenViewerFeature(
         Action.SaveTapped -> {
             val page = state.selectedPage
             val image = page?.image
-            if (state.isSaving || page == null || page.isVideo || page.file != null || image == null) {
+            if (state.isSaving || page == null || page.isVideo || page.file != null || image == null ||
+                page.codexPlusOriginalPending
+            ) {
                 Reduced(state)
             } else {
                 val photoSave = dependency(PhotoSaveClient)
@@ -458,7 +467,7 @@ class FullscreenViewerFeature(
                 Reduced(state, Effect.run<Action>(onError = { error, send -> send(Action.ShareFailed(AgentFileError.network(error))) }) {
                     share.share(page.videoURL, page.name ?: page.label)
                 }.cancellable(ExportSlot, cancelInFlight = true))
-            } else if (page == null || page.isVideo || page.file != null || image == null) {
+            } else if (page == null || page.isVideo || page.file != null || image == null || page.codexPlusOriginalPending) {
                 Reduced(state)
             } else {
                 val imageShare = dependency(ImageShareClient)
@@ -595,6 +604,9 @@ class FullscreenViewerFeature(
         val original = page.original.takeIf { !page.hasDecodedOriginal }
         val source = page.imageSource.takeIf { page.image == null }
         val server = state.preview.server
+        val codexThreadID = page.codexPlusThreadID
+        val codexPath = page.codexPlusPath
+        val codexServer = server?.takeIf { it.isCodexPlus && codexThreadID != null && codexPath != null }
         val decodeContext = dependency(VisualDecodeContext)
         val effect: Effect<Action> = if (original != null || source != null) {
             Effect.run { send ->
@@ -608,6 +620,32 @@ class FullscreenViewerFeature(
                     null
                 }
                 send(Action.SourceLoaded(id, image))
+            }
+        } else if (codexServer != null && codexThreadID != null && codexPath != null) {
+            val cached = CachedImage.cached(id, page.mediaHash)
+            if (cached != null) {
+                return if (page.image === cached && page.hasDecodedCodexPlusOriginal) Reduced(state)
+                else Reduced(state.withPage(index, page.copy(
+                    image = cached,
+                    hasDecodedCodexPlusOriginal = true,
+                    placeholderSize = null,
+                )))
+            }
+            Effect.run { send ->
+                val loaded = try {
+                    val image = withContext(decodeContext) {
+                        val data = CodexPlusAdapter.loadThreadImage(codexServer, codexThreadID, codexPath)
+                        CachedImage.decoded(id, data, page.mediaHash)
+                    }
+                    Action.MediaLoaded(id, image)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: OpenCodeClientError) {
+                    Action.MediaLoaded(id, null, unavailable = error.statusCode == 404 || error.statusCode == 400)
+                } catch (_: Exception) {
+                    Action.MediaLoaded(id, null)
+                }
+                send(loaded)
             }
         } else {
             val hash = page.mediaHash ?: return Reduced(state)
@@ -624,7 +662,15 @@ class FullscreenViewerFeature(
                 send(loaded)
             }
         }
-        return Reduced(state.withPage(index, page.copy(loadFailed = false)), effect.cancellable(PageLoadID(id), cancelInFlight = true))
+        // A distant path-backed page can come back from cache with only its thumbnail restored.
+        val loadingPage = if (page.image == null && codexPath != null) {
+            CachedImage.cachedThumbnail(id, page.mediaHash)?.let { page.copy(image = it) } ?: page
+        } else page
+        val loadingState = if (loadingPage === page) state else state.withPage(index, loadingPage)
+        return Reduced(
+            loadingState.withPage(index, loadingPage.copy(loadFailed = false)),
+            effect.cancellable(PageLoadID(id), cancelInFlight = true),
+        )
     }
 
     private fun State.withPage(index: Int, page: TranscriptImagePreview.Page): State =
@@ -978,7 +1024,7 @@ private fun ViewerActions(
     }
     if (file == null && !page.isVideo) {
         OpenCodeIconButton(SFSymbol.SquareAndArrowDown, stringResource(R.string.media_viewer_save_to_photos_description), { send(Action.SaveTapped) }, Modifier.testTag("image-gallery-save"),
-            style = OpenCodeIconButtonStyle.Standard, enabled = !state.isSaving && page.image != null)
+            style = OpenCodeIconButtonStyle.Standard, enabled = !state.isSaving && page.image != null && !page.codexPlusOriginalPending)
     }
     val progress = file?.shareProgress
     if (progress != null) {
@@ -992,7 +1038,8 @@ private fun ViewerActions(
     } else if (file == null || content != null) {
         OpenCodeIconButton(SFSymbol.SquareAndArrowUp, stringResource(CoreR.string.common_share), { send(Action.ShareTapped(file)) },
             Modifier.testTag(if (file == null) "image-gallery-share" else "agent-file-share"),
-            style = OpenCodeIconButtonStyle.Standard, enabled = file != null || page.videoURL != null || (!page.isVideo && page.image != null))
+            style = OpenCodeIconButtonStyle.Standard, enabled = file != null || page.videoURL != null ||
+                (!page.isVideo && page.image != null && !page.codexPlusOriginalPending))
     }
 }
 

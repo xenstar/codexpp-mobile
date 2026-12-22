@@ -97,6 +97,11 @@ data class TranscriptImagePreview(val id: String, val pages: List<Page>, val ser
          * full-resolution pixels decode; laid out at this, the file's own size.
          */
         val placeholderSize: AgentImageSize? = null,
+        /** Codex++ attachments with a local desktop path fetch the original through the image route. */
+        val codexPlusThreadID: String? = null,
+        val codexPlusPath: String? = null,
+        /** True once the original behind [codexPlusPath] is decoded, not just its cached thumbnail. */
+        val hasDecodedCodexPlusOriginal: Boolean = false,
     ) {
         constructor(file: AgentFileDestination) : this(
             id = file.reference.zoomSourceID,
@@ -110,16 +115,19 @@ data class TranscriptImagePreview(val id: String, val pages: List<Page>, val ser
         )
 
         val usesFileViewer: Boolean get() = file != null || videoURL != null
-        val originalPending: Boolean get() = original != null && !hasDecodedOriginal && !originalFailed
+        val codexPlusOriginalPending: Boolean
+            get() = codexPlusPath != null && !hasDecodedCodexPlusOriginal && !loadFailed && !isUnavailable
+        val originalPending: Boolean
+            get() = (original != null && !hasDecodedOriginal && !originalFailed) || codexPlusOriginalPending
 
         // Snapshots compare arrays and bitmaps by identity: never scan pixels on the UI thread.
         override fun hashCode(): Int = id.hashCode()
 
         internal fun evicted(): Page = if (image != null && !isUnavailable && !originalFailed && (
-                !usesFileViewer && (original != null || mediaHash != null || imageSource != null) ||
+                !usesFileViewer && (original != null || mediaHash != null || imageSource != null || codexPlusPath != null) ||
                     videoURL == null && file?.reference?.kind == AgentFileReference.Kind.Image
             )
-        ) copy(image = null, hasDecodedOriginal = false, placeholderSize = null) else this
+        ) copy(image = null, hasDecodedOriginal = false, hasDecodedCodexPlusOriginal = false, placeholderSize = null) else this
     }
 
     constructor(file: AgentFileDestination, server: OpenCodeServer) : this(file.reference.zoomSourceID, listOf(Page(file)), server)
@@ -141,7 +149,10 @@ data class TranscriptImagePreview(val id: String, val pages: List<Page>, val ser
         ): TranscriptImagePreview? {
             val items = attachments.mapNotNull { attachment ->
                 val image = CachedImage.cached(attachment.id, attachment.mediaHash)
-                if (image != null || attachment.data.isNotEmpty() || attachment.mediaHash != null || attachment.isUnavailable) {
+                val pathBacked = attachment.codexPlusPath != null && attachment.codexPlusThreadID != null
+                if (image != null || attachment.data.isNotEmpty() || attachment.mediaHash != null ||
+                    attachment.isUnavailable || pathBacked
+                ) {
                     attachment to image
                 } else null
             }
@@ -150,7 +161,9 @@ data class TranscriptImagePreview(val id: String, val pages: List<Page>, val ser
                 selectedID,
                 items.mapIndexed { index, (attachment, image) ->
                     val bytes = MediaReferenceResolver.resolvedData(attachment)
-                    val thumbnail = if (image == null && bytes != null) CachedImage.cachedThumbnail(attachment.id, attachment.mediaHash) else null
+                    val thumbnail = if (image == null) CachedImage.cachedThumbnail(attachment.id, attachment.mediaHash) else null
+                    val pathBacked = attachment.codexPlusPath != null && attachment.codexPlusThreadID != null
+                    val pathLoadable = pathBacked && server?.isCodexPlus == true
                     Page(
                         id = attachment.id,
                         image = image ?: thumbnail,
@@ -160,8 +173,12 @@ data class TranscriptImagePreview(val id: String, val pages: List<Page>, val ser
                         placeholderSize = if (thumbnail != null && bytes != null) CachedImage.pixelSize(bytes) else null,
                         mediaHash = attachment.mediaHash,
                         name = attachment.name,
-                        isUnavailable = attachment.isUnavailable || MediaReferenceResolver.isUnavailable(attachment, server),
+                        isUnavailable = attachment.isUnavailable || MediaReferenceResolver.isUnavailable(attachment, server) ||
+                            (pathBacked && !pathLoadable && image == null && bytes == null),
                         labelIsPlaceholder = attachment.name == null,
+                        codexPlusThreadID = attachment.codexPlusThreadID,
+                        codexPlusPath = attachment.codexPlusPath,
+                        hasDecodedCodexPlusOriginal = image != null && attachment.codexPlusPath != null,
                     )
                 },
                 server,

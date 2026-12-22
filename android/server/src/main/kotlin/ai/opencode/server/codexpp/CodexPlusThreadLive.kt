@@ -117,6 +117,9 @@ internal class CodexPlusThreadLive(
                 return
             }
             val held = baseline.get()
+            AppLog.network.info {
+                "codex++ live thread: connect resume=${held?.cursor != null} lastSeq=${held?.seq ?: 0}"
+            }
             val end = try {
                 openOnce(held)
             } catch (error: CancellationException) {
@@ -126,6 +129,9 @@ internal class CodexPlusThreadLive(
                 End(EndKind.TRANSPORT, acceptedAny = false, hadBaseline = held != null)
             }
             if (stopped.get()) return
+            AppLog.network.info {
+                "codex++ live thread: closed kind=${end.kind} accepted=${end.acceptedAny} baseline=${end.hadBaseline}"
+            }
             when (end.kind) {
                 EndKind.AUTH -> {
                     val error = end.error ?: OpenCodeClientError(
@@ -283,6 +289,7 @@ internal class CodexPlusThreadLive(
                                         "closed" -> {
                                             val reconnect = (frame["reconnect"] as? JsonPrimitive)
                                                 ?.takeIf { !it.isString }?.booleanOrNull == true
+                                            AppLog.network.info { "codex++ live thread: server closed reconnect=$reconnect" }
                                             closeNormally(socket)
                                             return@coroutineScope End(
                                                 EndKind.RECONNECT,
@@ -292,6 +299,7 @@ internal class CodexPlusThreadLive(
                                             )
                                         }
                                         "error" -> {
+                                            AppLog.network.info { "codex++ live thread: server error frame" }
                                             closeNormally(socket)
                                             return@coroutineScope End(
                                                 EndKind.BACKOFF,
@@ -306,6 +314,7 @@ internal class CodexPlusThreadLive(
                                                 CodexPlusThreadSync.accept(it, frame, sessionID)
                                             }) ?: CodexPlusThreadSync.acceptView(frame, sessionID)
                                             if (accepted == null) {
+                                                AppLog.network.info { "codex++ live thread: frame mismatch type=$type" }
                                                 closeNormally(socket)
                                                 return@coroutineScope End(
                                                     EndKind.MISMATCH,
@@ -315,6 +324,7 @@ internal class CodexPlusThreadLive(
                                             }
                                             val ack = """{"ack":${accepted.seq}}"""
                                             if (!socket.send(ack)) {
+                                                AppLog.network.info { "codex++ live thread: ack send failed" }
                                                 return@coroutineScope End(
                                                     EndKind.TRANSPORT,
                                                     acceptedAny = acceptedAny,
@@ -338,6 +348,7 @@ internal class CodexPlusThreadLive(
                             }
                         }
                         SocketEvent.Closed -> {
+                            AppLog.network.info { "codex++ live thread: transport closed" }
                             return@coroutineScope End(
                                 EndKind.TRANSPORT,
                                 acceptedAny = acceptedAny,
@@ -345,6 +356,7 @@ internal class CodexPlusThreadLive(
                             )
                         }
                         SocketEvent.Stale -> {
+                            AppLog.network.info { "codex++ live thread: watchdog stale" }
                             runCatching { socket.cancel() }
                             return@coroutineScope End(
                                 EndKind.TRANSPORT,
