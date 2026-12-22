@@ -193,7 +193,18 @@ data class OpenCodePairingLink(
                 it.code == first.code && it.protocol == first.protocol && it.fingerprint == first.fingerprint
             }
             val origins = matching.flatMap { it.candidateOrigins }.distinct()
-            return OpenCodePairingLink(origins[0], first.code, origins.drop(1), first.name, first.protocol, first.fingerprint)
+            // Rebuilding the link must keep which origins are public: a copied `cf` address uses
+            // system-CA TLS, never the LAN certificate pin carried by the same link.
+            val publicOrigins = matching.flatMap { it.publicOrigins }.distinct().filter { it in origins }
+            return OpenCodePairingLink(
+                origins[0],
+                first.code,
+                origins.drop(1),
+                first.name,
+                first.protocol,
+                first.fingerprint,
+                publicOrigins,
+            )
         }
 
         private val wrapBreak = Regex("""[ \t]*\r?\n[ \t]*(?![ \t]*\r?\n|(?i:https?|opencode(?:-ios)?)://)""")
@@ -418,8 +429,10 @@ data class OpenCodePairingLink(
                 normalizedOrigin("https://$host$port") ?: return null
             }.distinct().filter { it != primary }
             val publicOrigin = rawPublicHost?.let { host ->
-                // `cf` is a bare public hostname: no scheme, port, path, credentials or whitespace.
-                if (host.any { it.isWhitespace() || it in "/?#@:," }) return null
+                // `cf` is a public hostname with an optional port (custom-port fixed tunnels carry
+                // `host:port`): no scheme, path, credentials, whitespace or extra colons.
+                if (host.any { it.isWhitespace() || it in "/?#@," }) return null
+                if (host.count { it == ':' } > 1 || host.startsWith(':') || host.endsWith(':')) return null
                 normalizedOrigin("https://$host") ?: return null
             }
             val publicOrigins = listOfNotNull(publicOrigin)

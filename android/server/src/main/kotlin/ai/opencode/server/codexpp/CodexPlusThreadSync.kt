@@ -10,10 +10,11 @@ import kotlinx.serialization.json.JsonPrimitive
  * Client-side rules for Codex++ incremental thread reads.
  *
  * A [Baseline] is the last server-validated `prefix` (SHA-256 over completed turns) together with
- * the raw turns it covers. A stream frame is applied only when it is structurally valid and
- * matches that baseline; anything else returns null so the adapter falls back to a full GET. This
- * is not a cache: the server decides whether a delta is still valid, and a new prefix replaces
- * the baseline after every accepted frame.
+ * the raw turns it covers. Threads with zero or one turn have no completed turns to hash, so an
+ * empty `prefix` is a valid baseline value for them (it is simply not sent as `have`). A stream
+ * frame is applied only when it is structurally valid and matches that baseline; anything else
+ * returns null so the adapter falls back to a full GET. This is not a cache: the server decides
+ * whether a delta is still valid, and a new prefix replaces the baseline after every accepted frame.
  */
 internal object CodexPlusThreadSync {
     data class Baseline(
@@ -46,12 +47,13 @@ internal object CodexPlusThreadSync {
 
     /**
      * The baseline carried by a full GET (`?viewer=1&sync=1`) response body, or null when the
-     * server does not support incremental sync (no nonempty prefix), the response is for another
-     * thread, or its turns are not usable for patching.
+     * server does not support incremental sync (no prefix field), the response is for another
+     * thread, or its turns are not usable for patching. An empty prefix is accepted: desktop sends
+     * it for live threads with zero or one turn.
      */
     fun baselineFromView(data: JsonObject, threadID: String): Baseline? {
         if (data.strictString("threadId") != threadID) return null
-        val prefix = data.strictString("prefix")?.takeIf { it.isNotEmpty() } ?: return null
+        val prefix = data.strictString("prefix") ?: return null
         return Baseline(prefix, turnsOf(data) ?: return null)
     }
 
@@ -63,18 +65,17 @@ internal object CodexPlusThreadSync {
      * Accepts a `delta` that validates against [baseline] and [threadID], merging it into a full
      * thread view body. A continuing delta must carry `base == baseline.seq` and
      * `seq == baseline.seq + 1`; a sequence reset (`base == 0, seq == 1`) is accepted only when
-     * the frame prefix still matches the held nonempty prefix. `view`, `error`, `closed`,
-     * `revoked`, malformed frames, or any mismatch return null: the caller must discard the
-     * baseline and read a fresh full view.
+     * the frame prefix still matches the held nonempty prefix (a reset can never carry an empty
+     * prefix). Continuing deltas (`base > 0`) may carry an empty prefix: desktop omits it for
+     * zero/one-turn threads. `view`, `error`, `closed`, `revoked`, malformed frames, or any
+     * mismatch return null: the caller must discard the baseline and read a fresh full view.
      */
     fun accept(baseline: Baseline, frame: JsonObject, threadID: String): Accepted? {
         val delta = parseFrame(frame) as? Frame.Delta ?: return null
-        if (baseline.prefix.isEmpty()) return null
-        if (delta.prefix.isEmpty()) return null
         if (delta.meta.strictString("threadId") != threadID) return null
         if (delta.cursor != null && !validCursor(delta.cursor)) return null
         val sequenceValid = when {
-            delta.base == 0 -> delta.seq == 1 && baseline.prefix == delta.prefix
+            delta.base == 0 -> delta.seq == 1 && baseline.prefix.isNotEmpty() && baseline.prefix == delta.prefix
             baseline.seq > 0 -> delta.base == baseline.seq && delta.seq == baseline.seq + 1
             else -> false
         }
@@ -110,12 +111,12 @@ internal object CodexPlusThreadSync {
     /**
      * Accepts a first-frame full `view` (seq 1): the stream sends one when it has no usable
      * baseline (first read, or completed history changed). The view becomes the new full body and
-     * its frame-level prefix seeds the next delta request.
+     * its frame-level prefix seeds the next delta request. The prefix may be empty for a live
+     * thread with zero or one turn. A frame without a cursor clears any held resume cursor.
      */
     fun acceptView(frame: JsonObject, threadID: String): Accepted? {
         val view = parseFrame(frame) as? Frame.View ?: return null
         if (view.seq != 1) return null
-        if (view.prefix.isEmpty()) return null
         if (view.view.strictString("threadId") != threadID) return null
         val turns = turnsOf(view.view) ?: return null
         return Accepted(

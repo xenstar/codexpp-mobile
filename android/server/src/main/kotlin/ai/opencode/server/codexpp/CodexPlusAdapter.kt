@@ -553,7 +553,15 @@ object CodexPlusAdapter {
     /** Writes a model pick (and its reasoning effort, when the model has one) through settings. */
     suspend fun switchModel(server: OpenCodeServer, sessionID: String, model: OpenCodeModelRef) {
         requireRole(server, "full")
-        val raw = modelRawKeys[modelRawKey(server, model)] ?: "${model.providerID}/${model.id}"
+        // Codex++ model ids are opaque: desktop may list an unprefixed name such as `gpt-5.4`.
+        // `parseModelRef` files those under the synthetic `codex` provider, which must never be
+        // written back as a `codex/` prefix. Only a real provider prefix is reconstructed when
+        // the raw catalog id was not cached for this server.
+        val raw = modelRawKeys[modelRawKey(server, model)] ?: if (model.providerID == "codex") {
+            model.id
+        } else {
+            "${model.providerID}/${model.id}"
+        }
         val body = buildMap {
             put("model", JsonPrimitive(raw))
             model.variant?.trimmedWhitespace()?.ifEmpty { null }?.let { put("effort", JsonPrimitive(it)) }
@@ -904,7 +912,7 @@ object CodexPlusAdapter {
     private suspend fun sendTextConfirmed(server: OpenCodeServer, sessionID: String, text: String): String {
         // A failed snapshot happens before any POST: the prompt was never sent.
         val key = sessionKey(server, sessionID)
-        val previousIDs = userMessageIDs(requestThreadView(server, sessionID), key)
+        val previousIDs = userMessageIDs(readThreadSnapshot(server, sessionID), key)
         try {
             sendText(server, sessionID, text)
         } catch (cancelled: CancellationException) {
@@ -918,7 +926,9 @@ object CodexPlusAdapter {
         // hundred milliseconds later. Poll only the read side. The POST is never replayed.
         repeat(PROMPT_CONFIRMATION_POLLS) { poll ->
             val view = try {
-                requestThreadView(server, sessionID)
+                // A plain GET is enough to confirm arrival. Reusing the stream read here would
+                // open and close a WebSocket (with TLS + a desktop snapshot) on every poll.
+                readThreadSnapshot(server, sessionID)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: OpenCodeClientError) {
@@ -932,6 +942,13 @@ object CodexPlusAdapter {
             if (poll + 1 < PROMPT_CONFIRMATION_POLLS) delay(PROMPT_CONFIRMATION_DELAY)
         }
         throw promptSendUnconfirmed()
+    }
+
+    /** A read-only thread view for confirmation; never touches the stream baseline. */
+    private suspend fun readThreadSnapshot(server: OpenCodeServer, sessionID: String): ThreadView {
+        val data = codexPlusRequest(server, "GET", "/api/threads/$sessionID") as? JsonObject
+            ?: throw OpenCodeClientError("The server returned an invalid Codex++ thread view.")
+        return parseThreadView(data, sessionID)
     }
 
     private fun userMessageIDs(view: ThreadView, key: String): Set<String> {
@@ -968,7 +985,8 @@ object CodexPlusAdapter {
     private fun findNewQueuedID(items: List<JsonElement>, text: String, previousIDs: Set<String>): String? {
         for (element in items.asReversed()) {
             val item = element as? JsonObject ?: continue
-            if (item.fieldString("text") == text) {
+            // Desktop trims queued text before storing it; compare the same normalized form.
+            if (item.fieldString("text")?.trim() == text.trim()) {
                 val id = item.fieldString("id")?.takeIf { it.isNotEmpty() }
                 if (id != null && id !in previousIDs) return id
             }
@@ -1054,7 +1072,7 @@ object CodexPlusAdapter {
                 val nextCursor = initialChanges.fieldString("cursor") ?: cursor
                 // Deletion is inferred by diffing snapshots, so the snapshot must cover every
                 // thread-list page; an unseen row on page 2 is not a deleted thread.
-                previous = requestAllThreadRows(server).associateBy { it.session.id }
+                previous = requestEventThreadRows(server).associateBy { it.session.id }
                 // Commit only after the matching thread snapshot was read successfully.
                 cursor = nextCursor
                 emit(OpenCodeServerEvent.Connected)
@@ -1077,14 +1095,17 @@ object CodexPlusAdapter {
                 cursor = nextCursor
                 continue
             }
-            val next = requestAllThreadRows(server).associateBy { it.session.id }
+            val next = requestEventThreadRows(server).associateBy { it.session.id }
             // Changed polls also refresh pending approvals through the existing attention path.
             // The change cursor is committed only after this reconciliation has succeeded.
             emit(OpenCodeServerEvent.AttentionChanged(null))
             for ((id, row) in next) {
                 val old = known[id]
                 if (old == null) {
-                    emit(OpenCodeServerEvent.SessionCreated(id, null))
+                    // Archived rows are kept in the snapshot only to tell archiving apart from
+                    // deletion. A thread first seen archived is not announced as newly created;
+                    // its later unarchive emits SessionArchiveChanged for the snapshot refresh.
+                    if (!row.session.isArchived) emit(OpenCodeServerEvent.SessionCreated(id, null))
                 } else {
                     if (old.session.serverTitle != row.session.serverTitle) {
                         emit(OpenCodeServerEvent.SessionRenamed(id, row.session.title))
@@ -1102,7 +1123,8 @@ object CodexPlusAdapter {
                         )
                     }
                 }
-                if (row.active || old == null || old.session.updatedAt != row.session.updatedAt) {
+                val newlyVisible = old == null && !row.session.isArchived
+                if (newlyVisible || (old != null && (row.active || old.session.updatedAt != row.session.updatedAt))) {
                     emit(OpenCodeServerEvent.MessageInvalidated(id))
                 }
             }
@@ -1135,9 +1157,10 @@ object CodexPlusAdapter {
         server: OpenCodeServer,
         query: String? = null,
         cursor: String? = null,
+        archived: Boolean = false,
     ): ThreadPage {
         val parameters = buildList {
-            add("archived" to "false")
+            add("archived" to if (archived) "true" else "false")
             query?.takeIf { it.isNotEmpty() }?.let { add("query" to it) }
             cursor?.takeIf { it.isNotEmpty() }?.let { add("cursor" to it) }
         }
@@ -1155,13 +1178,17 @@ object CodexPlusAdapter {
      * Every thread-list row across all pages. Used where the caller diffs snapshots (deletion,
      * renames, execution state); a single page is only a window of the full list.
      */
-    private suspend fun requestAllThreadRows(server: OpenCodeServer, query: String? = null): List<ThreadRow> {
+    private suspend fun requestAllThreadRows(
+        server: OpenCodeServer,
+        query: String? = null,
+        archived: Boolean = false,
+    ): List<ThreadRow> {
         val rows = LinkedHashMap<String, ThreadRow>()
         val seenCursors = HashSet<String>()
         var cursor: String? = null
         var pages = 0
         while (true) {
-            val page = requestThreadPage(server, query = query, cursor = cursor)
+            val page = requestThreadPage(server, query = query, cursor = cursor, archived = archived)
             for (row in page.rows) rows[row.session.id] = row
             val next = page.nextCursor?.takeIf { it.isNotEmpty() } ?: break
             if (!seenCursors.add(next) || ++pages > MAX_THREAD_LIST_PAGES) {
@@ -1169,6 +1196,19 @@ object CodexPlusAdapter {
             }
             cursor = next
         }
+        return rows.values.toList()
+    }
+
+    /**
+     * Every thread in both archive dimensions. `GET /api/threads` defaults to `archived=false`, so
+     * diffing only that list would mistake a thread archived on the desktop for a deleted one (and
+     * would never see it unarchived). The archive flag travels on each row so callers can emit the
+     * right transition; a thread is deleted only when it is absent from both lists.
+     */
+    private suspend fun requestEventThreadRows(server: OpenCodeServer): List<ThreadRow> {
+        val rows = LinkedHashMap<String, ThreadRow>()
+        for (row in requestAllThreadRows(server, archived = false)) rows[row.session.id] = row
+        for (row in requestAllThreadRows(server, archived = true)) rows[row.session.id] = row
         return rows.values.toList()
     }
 

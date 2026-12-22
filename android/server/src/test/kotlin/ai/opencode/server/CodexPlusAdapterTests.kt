@@ -108,6 +108,25 @@ class CodexPlusAdapterTests {
     }
 
     @Test
+    fun aCustomPortCfOriginSurvivesCopiedPairingTextAndNeverUsesTheLanPin() {
+        val raw = "https://box.example:7443/#pair=ab12-cd34&fp=$colonFingerprint&cf=relay.example:8443"
+        val link = OpenCodePairingLink.decode(raw)!!
+        assertEquals(listOf("https://relay.example:8443"), link.publicOrigins)
+        assertNull(link.server.certificatePinFor("https://relay.example:8443"))
+        assertEquals(fingerprint, link.server.certificatePinFor("https://box.example:7443"))
+
+        // Pasting a link inside a sentence rebuilds it from the matched URLs. The public origin
+        // must stay public, otherwise the rebuilt link tries to pin the public relay certificate.
+        val copied = OpenCodePairingLink.decodeCopied("Pair with this link: $raw")!!
+        assertEquals(link.code, copied.code)
+        assertEquals(listOf("https://relay.example:8443"), copied.publicOrigins)
+        assertEquals(link.pinnedOrigins, copied.pinnedOrigins)
+        assertTrue(copied.server.pinnedURLs.none { it.contains("relay.example") })
+        assertNull(copied.server.certificatePinFor("https://relay.example:8443"))
+        assertEquals(fingerprint, copied.server.certificatePinFor("https://box.example:7443"))
+    }
+
+    @Test
     fun malformedCodexPlusLinksAreRejected() {
         for (text in listOf(
             "http://box.example/#pair=abcd1234",
@@ -121,7 +140,12 @@ class CodexPlusAdapterTests {
             "https://box.example/#pair=abcd1234&alt=,lan.example",
             "https://box.example/#pair=abcd1234&alt=lan.example/path",
             "https://box.example/#pair=abcd1234&cf=",
-            "https://box.example/#pair=abcd1234&cf=relay.example:443",
+            "https://box.example/#pair=abcd1234&cf=relay.example:",
+            "https://box.example/#pair=abcd1234&cf=relay.example:0",
+            "https://box.example/#pair=abcd1234&cf=relay.example:70000",
+            "https://box.example/#pair=abcd1234&cf=relay.example:abc",
+            "https://box.example/#pair=abcd1234&cf=:443",
+            "https://box.example/#pair=abcd1234&cf=relay.example:443:1",
             "https://box.example/#pair=abcd1234&cf=https://relay.example",
             "https://box.example/#pair=abcd1234&cf=relay.example&cf=other.example",
             "https://box.example/#pair=abcd1234&unknown=1",
@@ -370,15 +394,19 @@ class CodexPlusAdapterTests {
                     else -> Reply.Json(200, """{"ok":true,"data":{"cursor":"c3","changed":true}}""")
                 }
                 "GET /api/threads" -> {
-                    threadCalls++
-                    when (threadCalls) {
-                        // Initial snapshot: t2 and t3 live on page 2.
-                        1 -> page("${thread("t1", "2026-12-20T10:00:00Z")},${thread("t2", "2026-12-20T10:00:00Z")}", next = "p2")
-                        2 -> page(thread("t3", "2026-12-20T10:00:00Z"))
-                        // Changed poll: page 1 now holds only t1; t2/t3 moved to page 2.
-                        3 -> page(thread("t1", "2026-12-20T10:01:00Z"), next = "p2")
-                        4 -> page("${thread("t2", "2026-12-20T10:00:00Z")},${thread("t3", "2026-12-20T10:00:00Z")}")
-                        else -> page("${thread("t1", "2026-12-20T10:01:00Z")},${thread("t2", "2026-12-20T10:00:00Z")},${thread("t3", "2026-12-20T10:00:00Z")}")
+                    if (request.queryValue("archived") == "true") {
+                        page("")
+                    } else {
+                        threadCalls++
+                        when (threadCalls) {
+                            // Initial snapshot: t2 and t3 live on page 2.
+                            1 -> page("${thread("t1", "2026-12-20T10:00:00Z")},${thread("t2", "2026-12-20T10:00:00Z")}", next = "p2")
+                            2 -> page(thread("t3", "2026-12-20T10:00:00Z"))
+                            // Changed poll: page 1 now holds only t1; t2/t3 moved to page 2.
+                            3 -> page(thread("t1", "2026-12-20T10:01:00Z"), next = "p2")
+                            4 -> page("${thread("t2", "2026-12-20T10:00:00Z")},${thread("t3", "2026-12-20T10:00:00Z")}")
+                            else -> page("${thread("t1", "2026-12-20T10:01:00Z")},${thread("t2", "2026-12-20T10:00:00Z")},${thread("t3", "2026-12-20T10:00:00Z")}")
+                        }
                     }
                 }
                 else -> Reply.status(404)
@@ -398,8 +426,58 @@ class CodexPlusAdapterTests {
             assertTrue("no unseen thread may be reported deleted", events.none { it is OpenCodeServerEvent.SessionDeleted })
             assertEquals(
                 listOf(null, "p2", null, "p2"),
-                fixture.httpRequests.filter { it.route == "GET /api/threads" }.map { it.queryValue("cursor") }.take(4),
+                fixture.httpRequests.filter { it.route == "GET /api/threads" && it.queryValue("archived") != "true" }
+                    .map { it.queryValue("cursor") }.take(4),
             )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun archivingAThreadIsAnArchiveChangeAndOnlyAThreadAbsentFromBothListsIsDeleted() = runTest {
+        fun thread(id: String, archived: Boolean) =
+            """{"id":"$id","title":"Thread $id","preview":"","cwd":"/work/app","model":"openai/gpt-5","updatedAt":"2026-12-20T10:00:00Z","archived":$archived,"status":"idle"}"""
+        fun page(threads: String): Reply =
+            Reply.Json(200, """{"ok":true,"data":{"nextCursor":null,"threads":[$threads]}}""")
+        var afterChange = false
+        val fixture = WireFixture { request ->
+            when (request.route) {
+                "GET /api/changes" -> when (request.queryValue("since")) {
+                    null -> Reply.Json(200, """{"ok":true,"data":{"cursor":"c1","changed":true}}""")
+                    else -> {
+                        afterChange = true
+                        Reply.Json(200, """{"ok":true,"data":{"cursor":"c2","changed":true}}""")
+                    }
+                }
+                "GET /api/threads" -> {
+                    val archivedOnly = request.queryValue("archived") == "true"
+                    when {
+                        !afterChange && archivedOnly -> page("")
+                        // t2 is archived on the desktop; t3 is actually deleted.
+                        !afterChange -> page("${thread("t1", false)},${thread("t2", false)},${thread("t3", false)}")
+                        archivedOnly -> page(thread("t2", true))
+                        else -> page(thread("t1", false))
+                    }
+                }
+                else -> Reply.status(404)
+            }
+        }
+        try {
+            val events = OpenCodeClient.liveValue.events(codex(fixture)).take(4).toList()
+            assertEquals(
+                listOf(
+                    OpenCodeServerEvent.Connected,
+                    OpenCodeServerEvent.AttentionChanged(null),
+                    OpenCodeServerEvent.SessionArchiveChanged("t2", isArchived = true),
+                    OpenCodeServerEvent.SessionDeleted("t3"),
+                ),
+                events,
+            )
+            val listRequests = fixture.httpRequests.filter { it.route == "GET /api/threads" }
+            assertTrue(listRequests.isNotEmpty())
+            assertTrue(listRequests.all { it.queryValue("archived") in setOf("false", "true") })
+            assertTrue(listRequests.any { it.queryValue("archived") == "true" })
         } finally {
             fixture.close()
         }
@@ -580,6 +658,7 @@ class CodexPlusAdapterTests {
     @Test
     fun queueDeliveryAddsToTheDesktopQueue() = runTest {
         var added = false
+        // Desktop trims queued text before storing it; the confirmation must still match.
         fun items() = """[{"id":"q-old","text":"Old","editable":true}${if (added) """,{"id":"q-new","text":"Later","editable":true}""" else ""}]"""
         val fixture = WireFixture { request ->
             when (request.route) {
@@ -593,12 +672,12 @@ class CodexPlusAdapterTests {
         }
         try {
             OpenCodeClient.liveValue.sendPrompt(
-                codex(fixture), "t1", "Later", emptyList(), emptyList(), "m1", OpenCodeDelivery.Queue,
+                codex(fixture), "t1", "  Later \n", emptyList(), emptyList(), "m1", OpenCodeDelivery.Queue,
             )
             val sent = fixture.httpRequests.last()
             assertEquals("POST /api/threads/t1/queue", sent.route)
             assertEquals("add", sent.json().getValue("action").toString().trim('"'))
-            assertEquals("Later", sent.json().getValue("text").toString().trim('"'))
+            assertTrue(sent.bodyText, sent.bodyText.contains("Later"))
             assertEquals(
                 listOf("GET /api/threads/t1/queue", "POST /api/threads/t1/queue"),
                 fixture.httpRequests.map { it.route },
@@ -950,11 +1029,15 @@ class CodexPlusAdapterTests {
                     else -> throw AssertionError("The failed page read committed a cursor too early: ${request.query}")
                 }
                 "GET /api/threads" -> {
-                    threadReads += request.queryValue("since")
-                    when (threadReads.size) {
-                        1 -> Reply.Json(200, page("old", "2026-12-20T10:00:00Z"))
-                        2 -> Reply.Json(500, """{"ok":false,"error":"temporary"}""")
-                        else -> Reply.Json(200, page("new", "2026-12-20T10:01:00Z"))
+                    if (request.queryValue("archived") == "true") {
+                        Reply.Json(200, """{"ok":true,"data":{"nextCursor":null,"threads":[]}}""")
+                    } else {
+                        threadReads += request.queryValue("since")
+                        when (threadReads.size) {
+                            1 -> Reply.Json(200, page("old", "2026-12-20T10:00:00Z"))
+                            2 -> Reply.Json(500, """{"ok":false,"error":"temporary"}""")
+                            else -> Reply.Json(200, page("new", "2026-12-20T10:01:00Z"))
+                        }
                     }
                 }
                 else -> Reply.status(404)

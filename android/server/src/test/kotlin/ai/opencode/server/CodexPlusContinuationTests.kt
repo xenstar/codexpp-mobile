@@ -144,7 +144,7 @@ class CodexPlusContinuationTests {
     }
 
     @Test
-    fun acceptedPostConfirmsADelayedDesktopEchoWithTrimmedOuterWhitespace() = runTest {
+    fun acceptedPostConfirmsADelayedTrimmedSteeringEchoWithoutOpeningAStream() = runTest {
         var posts = 0
         var readsAfterPost = 0
         val fixture = WireFixture { request ->
@@ -154,8 +154,9 @@ class CodexPlusContinuationTests {
                         ""
                     } else {
                         readsAfterPost++
-                        // Desktop trims the prompt; the item becomes visible only after a delay.
-                        if (readsAfterPost <= 2) "" else """{"id":"recorded-1","type":"userMessage","text":"hello there"}"""
+                        // Desktop trims the prompt and a running thread records it as a steering
+                        // item; it becomes visible only after a delay.
+                        if (readsAfterPost <= 2) "" else """{"id":"recorded-1","type":"steeringUserMessage","text":"hello there"}"""
                     }
                     Reply.Json(200, """{"ok":true,"data":{"threadId":"t1","turns":[{"turnId":"turn","items":[$items]}]}}""")
                 }
@@ -173,6 +174,8 @@ class CodexPlusContinuationTests {
             assertEquals("recorded-1", id)
             assertEquals(1, posts)
             assertEquals(3, readsAfterPost)
+            assertEquals(4, fixture.httpRequests.count { it.route == "GET /api/threads/t1" })
+            assertTrue(fixture.requests.none { it.path.endsWith("/stream") })
         } finally { fixture.close() }
     }
 

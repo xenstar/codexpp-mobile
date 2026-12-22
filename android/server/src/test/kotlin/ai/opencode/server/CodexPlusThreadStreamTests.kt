@@ -59,10 +59,12 @@ class CodexPlusThreadStreamTests {
         prefix: String,
         seq: Int = 1,
         threadID: String = "t1",
-        cursor: String = cursorFor(seq),
-    ): String =
-        """{"type":"view","seq":$seq,"prefix":"$prefix","cursor":"$cursor","view":{"threadId":"$threadID","title":"Work","cwd":"/work/app","runtime":"active",
+        cursor: String? = cursorFor(seq),
+    ): String {
+        val cursorField = cursor?.let { ""","cursor":"$it"""" } ?: ""
+        return """{"type":"view","seq":$seq,"prefix":"$prefix"$cursorField,"view":{"threadId":"$threadID","title":"Work","cwd":"/work/app","runtime":"active",
             "turns":[{"turnId":"turn-1","items":[{"id":"a1","type":"agentMessage","text":"$text"}]}]}}"""
+    }
 
     // `keep` excludes the appended turn, so appending to the single turn of these fixtures is
     // `keep: 0` and patches `turns[0]` at append index 0.
@@ -72,11 +74,12 @@ class CodexPlusThreadStreamTests {
         base: Int = seq - 1,
         keep: Int = 0,
         append: String? = null,
-        cursor: String = cursorFor(seq),
+        cursor: String? = cursorFor(seq),
         threadID: String = "t1",
     ): String {
         val appendField = append?.let { ""","append":{"index":0,"text":"${it.replace("\"", "\\\"")}"}""" } ?: ""
-        return """{"type":"delta","seq":$seq,"base":$base,"prefix":"$prefix","cursor":"$cursor","keep":$keep,
+        val cursorField = cursor?.let { ""","cursor":"$it"""" } ?: ""
+        return """{"type":"delta","seq":$seq,"base":$base,"prefix":"$prefix"$cursorField,"keep":$keep,
             "meta":{"threadId":"$threadID","title":"Work","cwd":"/work/app","runtime":"active"},"turns":[]$appendField}"""
     }
 
@@ -144,6 +147,74 @@ class CodexPlusThreadStreamTests {
         assertEquals("""{"ack":2}""", probe2.received.poll(5, TimeUnit.SECONDS))
 
         // Neither read fell back to the full thread GET.
+        assertNull(mock.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test
+    fun anEmptyPrefixThreadStaysOnTheStreamForItsViewAndContinuingDeltas() = runTest {
+        // Desktop returns `prefix: ""` for live threads with zero or one turn. It must not be
+        // rejected (which would add a full GET to every refresh).
+        val (ws1, probe1) = upgrade { socket -> socket.send(viewFrame("Hel", "")) }
+        mock.enqueue(ws1)
+        val (ws2, probe2) = upgrade { socket -> socket.send(delta(prefix = "", seq = 2, base = 1, append = "lo")) }
+        mock.enqueue(ws2)
+
+        val api = codex()
+        assertEquals("Hel", transcriptText(api))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = null)
+        assertEquals("""{"ack":1}""", probe1.received.poll(5, TimeUnit.SECONDS))
+
+        assertEquals("Hello", transcriptText(api))
+        // Empty prefix is not sent as `have`, but the cursor/seq pair still resumes.
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = null, resume = cursorFor(1), lastSeq = 1)
+        assertEquals("""{"ack":2}""", probe2.received.poll(5, TimeUnit.SECONDS))
+        assertNull(mock.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test
+    fun aResumeMissThatFallsBackToSeqOneDeltaIsAcceptedWithoutAFullGet() = runTest {
+        val (ws1, _) = upgrade { socket -> socket.send(viewFrame("Hel", "p1")) }
+        mock.enqueue(ws1)
+        // Server could not use the cursor but the completed prefix still matches: it silently
+        // restarts at base 0 / seq 1 with the same prefix instead of sending a view.
+        val (ws2, probe2) = upgrade { socket ->
+            socket.send(delta(prefix = "p1", seq = 1, base = 0, append = "lo", cursor = cursorFor(1)))
+        }
+        mock.enqueue(ws2)
+
+        val api = codex()
+        assertEquals("Hel", transcriptText(api))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = null)
+
+        assertEquals("Hello", transcriptText(api))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = 1)
+        assertEquals("""{"ack":1}""", probe2.received.poll(5, TimeUnit.SECONDS))
+        assertNull(mock.takeRequest(200, TimeUnit.MILLISECONDS))
+    }
+
+    @Test
+    fun aValidFrameWithoutCursorClearsTheHeldResumeCursor() = runTest {
+        val (ws1, probe1) = upgrade { socket -> socket.send(viewFrame("Hel", "p1")) }
+        mock.enqueue(ws1)
+        // Turns that end in tool calls omit `cursor`; this is valid and must reset resume state.
+        val (ws2, probe2) = upgrade { socket -> socket.send(delta(prefix = "p2", seq = 2, base = 1, append = "lo", cursor = null)) }
+        mock.enqueue(ws2)
+        val (ws3, probe3) = upgrade { socket -> socket.send(delta(prefix = "p3", seq = 3, base = 2, append = "!")) }
+        mock.enqueue(ws3)
+
+        val api = codex()
+        assertEquals("Hel", transcriptText(api))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = null)
+        assertEquals("""{"ack":1}""", probe1.received.poll(5, TimeUnit.SECONDS))
+
+        assertEquals("Hello", transcriptText(api))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = 1)
+        assertEquals("""{"ack":2}""", probe2.received.poll(5, TimeUnit.SECONDS))
+
+        // No cursor was issued with seq 2: ask for one again instead of replaying the old cursor.
+        assertEquals("Hello!", transcriptText(api))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p2", resume = "1", lastSeq = null)
+        assertEquals("""{"ack":3}""", probe3.received.poll(5, TimeUnit.SECONDS))
         assertNull(mock.takeRequest(200, TimeUnit.MILLISECONDS))
     }
 

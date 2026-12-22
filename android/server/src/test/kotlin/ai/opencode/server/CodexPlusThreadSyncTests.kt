@@ -26,11 +26,12 @@ class CodexPlusThreadSyncTests {
         )!!
 
     @Test
-    fun baselineNeedsMatchingThreadAndNonemptyPrefix() {
+    fun baselineNeedsMatchingThreadAndAPrefixField() {
         val view = obj("""{"threadId":"t1","prefix":"abc","turns":[{"turnId":"turn-1","items":[]}]}""")
         assertEquals("abc", CodexPlusThreadSync.baselineFromView(view, "t1")!!.prefix)
         assertNull(CodexPlusThreadSync.baselineFromView(view, "t2"))
-        assertNull(CodexPlusThreadSync.baselineFromView(obj("""{"threadId":"t1","prefix":"","turns":[]}"""), "t1"))
+        // Desktop sends `""` for live threads with zero or one turn: a valid, usable baseline.
+        assertEquals("", CodexPlusThreadSync.baselineFromView(obj("""{"threadId":"t1","prefix":"","turns":[]}"""), "t1")!!.prefix)
         assertNull(CodexPlusThreadSync.baselineFromView(obj("""{"threadId":"t1","turns":[]}"""), "t1"))
         assertNull(CodexPlusThreadSync.baselineFromView(obj("""{"prefix":"abc","turns":[]}"""), "t1"))
         assertNull(CodexPlusThreadSync.baselineFromView(obj("""{"threadId":"t1","prefix":"abc","turns":["x"]}"""), "t1"))
@@ -251,12 +252,11 @@ class CodexPlusThreadSyncTests {
     }
 
     @Test
-    fun aViewFrameWithoutAUsablePrefixThreadOrTurnsIsRejected() {
+    fun aViewFrameWithoutAThreadOrUsableTurnsIsRejected() {
         val good = """{"type":"view","seq":1,"prefix":"p1","cursor":"${cursor(1)}","view":{"threadId":"t1","turns":[{"turnId":"turn-1","items":[]}]}}"""
         assertNotNull(CodexPlusThreadSync.acceptView(obj(good), "t1"))
         val rejected = listOf(
             good.replace("\"seq\":1", "\"seq\":2"),
-            good.replace("\"prefix\":\"p1\"", "\"prefix\":\"\""),
             good.replace("\"prefix\":\"p1\"", "\"prefix\":null"),
             good.replace("\"threadId\":\"t1\"", "\"threadId\":\"t2\""),
             good.replace("\"threadId\":\"t1\",", ""),
@@ -269,5 +269,55 @@ class CodexPlusThreadSyncTests {
         for (frame in rejected) {
             assertNull(frame, CodexPlusThreadSync.acceptView(obj(frame), "t1"))
         }
+    }
+
+    @Test
+    fun emptyPrefixViewAndContinuingDeltasAreAcceptedAndMissingCursorClearsResume() {
+        val viewFrame = """{"type":"view","seq":1,"prefix":"","cursor":"${cursor(1)}","view":{"threadId":"t1","turns":[
+            {"turnId":"turn-1","items":[{"id":"a1","type":"agentMessage","text":"Hel"}]}]}}"""
+        val view = CodexPlusThreadSync.acceptView(obj(viewFrame), "t1")!!
+        assertEquals("", view.baseline.prefix)
+        assertEquals(1, view.baseline.seq)
+        assertEquals(cursor(1), view.baseline.cursor)
+
+        // Desktop omits `cursor` for turns without a text item; the valid frame must still merge
+        // and the old resume cursor must be cleared rather than reused.
+        val delta = CodexPlusThreadSync.accept(
+            view.baseline,
+            obj(
+                """{"type":"delta","seq":2,"base":1,"prefix":"","keep":0,
+                   "meta":{"threadId":"t1","cwd":"/work/app"},"turns":[],
+                   "append":{"index":0,"text":"lo"}}""",
+            ),
+            "t1",
+        )!!
+        assertEquals(2, delta.baseline.seq)
+        assertEquals("", delta.baseline.prefix)
+        assertNull(delta.baseline.cursor)
+        assertTrue(delta.baseline.turns.single()["items"].toString().contains(""""text":"Hello""""))
+
+        // The next delta is validated against the empty prefix of a still-short thread.
+        val continued = CodexPlusThreadSync.accept(
+            delta.baseline,
+            obj(
+                """{"type":"delta","seq":3,"base":2,"prefix":"","keep":0,
+                   "meta":{"threadId":"t1"},"turns":[],
+                   "append":{"index":0,"text":"!"}}""",
+            ),
+            "t1",
+        )!!
+        assertEquals(3, continued.baseline.seq)
+        assertTrue(continued.baseline.turns.single()["items"].toString().contains(""""text":"Hello!""""))
+
+        // A resume miss resets with base 0; it is valid only with a nonempty matching held prefix.
+        assertNull(
+            CodexPlusThreadSync.accept(
+                view.baseline,
+                obj("""{"type":"delta","seq":1,"base":0,"prefix":"","keep":0,"meta":{"threadId":"t1"},"turns":[]}"""),
+                "t1",
+            ),
+        )
+        val withoutCursor = obj(viewFrame.replace(",\"cursor\":\"${cursor(1)}\"", ""))
+        assertNull(CodexPlusThreadSync.acceptView(withoutCursor, "t1")!!.baseline.cursor)
     }
 }

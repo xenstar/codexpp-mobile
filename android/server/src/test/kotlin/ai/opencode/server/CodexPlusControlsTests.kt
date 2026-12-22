@@ -132,6 +132,34 @@ class CodexPlusControlsTests {
     }
 
     @Test
+    fun switchingAnUncachedUnprefixedDesktopModelDoesNotInventACodexPrefix() = runTest {
+        val fixture = WireFixture { request ->
+            when (request.route) {
+                "GET /api/threads/t1" -> Reply.Json(200, viewJson)
+                "POST /api/threads/t1/settings" -> Reply.Json(200, viewJson)
+                else -> Reply.status(404)
+            }
+        }
+        try {
+            val client = OpenCodeClient.liveValue
+            val server = codex(fixture)
+            // No catalog was loaded for this server, so the raw options id is not cached.
+            // `providerID == "codex"` is the synthetic provider for an unprefixed desktop id.
+            client.switchModel(
+                server,
+                "t1",
+                ai.opencode.server.model.OpenCodeModelRef(id = "gpt-5.4", providerID = "codex", variant = "high"),
+            )
+            val post = fixture.requests.last { it.route == "POST /api/threads/t1/settings" }
+            assertTrue(post.bodyText, post.bodyText.contains("\"model\":\"gpt-5.4\""))
+            assertFalse(post.bodyText, post.bodyText.contains("\"model\":\"codex/gpt-5.4\""))
+            assertTrue(post.bodyText, post.bodyText.contains("\"effort\":\"high\""))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun aViewOnlyDeviceGetsNoPickersAndASwitchIsRefused() = runTest {
         val fixture = WireFixture { Reply.status(404) }
         try {
