@@ -85,15 +85,15 @@ The immediate priorities are: **real-device validation of maintainer round-3 fix
 
 Test builds are published under [Releases](https://github.com/xenstar/codexpp-mobile/releases):
 
-- Current published test build: [`v0.9.11-codexpp.1-beta.2`](https://github.com/xenstar/codexpp-mobile/releases/tag/v0.9.11-codexpp.1-beta.2)
-- File: `CodexPlusPlus-Android-0.9.11-codexpp.1-beta.2-debug.apk`
+- Current published test build: [`v0.9.11-codexpp.1-beta.6`](https://github.com/xenstar/codexpp-mobile/releases/tag/v0.9.11-codexpp.1-beta.6)
+- File: `CodexPlusPlus-Android-0.9.11-codexpp.1-beta.6-debug.apk`
 - Requirement: Android 13 or newer
 - This is a **debug-signed test build**, not a production-signed release; see the known issues above
 
 Install with ADB:
 
 ```bash
-adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-beta.2-debug.apk
+adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-beta.6-debug.apk
 ```
 
 ## Build and test from source

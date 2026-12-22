@@ -85,15 +85,15 @@ Codex++ 在桌面上管理会话和任务，但离开电脑后很难继续跟进
 
 测试版 APK 发布在 [Releases](https://github.com/xenstar/codexpp-mobile/releases)：
 
-- 当前已发布的测试构建：[`v0.9.11-codexpp.1-beta.2`](https://github.com/xenstar/codexpp-mobile/releases/tag/v0.9.11-codexpp.1-beta.2)
-- 文件名：`CodexPlusPlus-Android-0.9.11-codexpp.1-beta.2-debug.apk`
+- 当前已发布的测试构建：[`v0.9.11-codexpp.1-beta.6`](https://github.com/xenstar/codexpp-mobile/releases/tag/v0.9.11-codexpp.1-beta.6)
+- 文件名：`CodexPlusPlus-Android-0.9.11-codexpp.1-beta.6-debug.apk`
 - 要求：Android 13 或更高版本
 - 这是 **debug 签名测试包**，不是生产签名版本；已知问题见上方状态表
 
 连接手机后可用 ADB 安装：
 
 ```bash
-adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-beta.2-debug.apk
+adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-beta.6-debug.apk
 ```
 
 ## 从源码构建与测试
