@@ -189,3 +189,12 @@ internal suspend fun TestStore<SessionFeature.State, SessionFeature.Action>.rece
         it.copy(autocomplete = it.autocomplete.copy(isLoadingCommands = false, loadingCommandsDirectoryKey = null, loadedCommandsDirectoryKey = key))
     }
 }
+
+/** The agents list answered with none: the folder is answered, so the menu says there are none. */
+internal fun SessionFeature.State.agentsAnswered(): SessionFeature.State =
+    copy(agentSelection = agentSelection.copy(answeredDirectory = ListedDirectory(effectiveDirectory)))
+
+/** The opening agents read answers with none. */
+internal suspend fun TestStore<SessionFeature.State, SessionFeature.Action>.receiveNoAgents() {
+    receive({ it is SessionFeature.Action.AgentsResponse }, "agentsResponse") { it.agentsAnswered() }
+}

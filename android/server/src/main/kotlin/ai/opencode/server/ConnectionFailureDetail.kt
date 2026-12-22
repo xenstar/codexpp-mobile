@@ -23,6 +23,7 @@ import java.security.cert.CertificateException
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLProtocolException
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.seconds
 
@@ -72,6 +73,9 @@ object UrlErrorCode {
             } else CANNOT_CONNECT_TO_HOST
         is SocketTimeoutException -> TIMED_OUT
         is SSLPeerUnverifiedException -> SERVER_CERTIFICATE_UNTRUSTED
+        // A TLS record failed after the handshake (BAD_DECRYPT mid-response, say): the
+        // connection was already open, so the request may have reached the server.
+        is SSLProtocolException -> NETWORK_CONNECTION_LOST
         is SSLHandshakeException -> if (error.hasCertificateCause()) SERVER_CERTIFICATE_UNTRUSTED else SECURE_CONNECTION_FAILED
         is SSLException -> SECURE_CONNECTION_FAILED
         // Android's network security config refusing cleartext.

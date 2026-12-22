@@ -67,7 +67,7 @@ internal fun SessionFeature.reduceHistory(
         }
     }
 
-    is Action.ShowEarlierTapped ->
+    is Action.ShowEarlierTapped -> {
         if (state.isLoadingEarlier || !state.hasEarlierItems || state.session == null) {
             Reduced(state)
         } else {
@@ -75,6 +75,7 @@ internal fun SessionFeature.reduceHistory(
             // Paging back in is browsing: the window mustn't settle under it.
             Reduced(loaded.state, Effect.merge(Effect.cancel(CancelID.WindowReset), loaded.effect))
         }
+    }
 
     is Action.FillEarlierHistory -> loadEarlierHistory(state)
 

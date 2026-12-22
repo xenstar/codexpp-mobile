@@ -147,6 +147,7 @@ private fun SessionComposerEnv.AgentButton() {
     val name by key(picks) { store.observe { it.currentAgentName } }
     val currentID by key(picks) { store.observe { it.currentAgentID } }
     val agents by store.observe { it.primaryAgents }
+    val empty by store.observe { it.agentMenuEmpty }
     ComposerHidden(foldsComposerControls) {
         ComposerAgentChip(
             isEnabled = true,
@@ -156,6 +157,7 @@ private fun SessionComposerEnv.AgentButton() {
             onOpen = { store.send(Action.AgentsRequested) },
             onPick = { store.send(Action.AgentPicked(it)) },
             targetDrop = ComposerLayoutMetrics.pickerTargetDrop.dp,
+            empty = empty,
         )
     }
 }

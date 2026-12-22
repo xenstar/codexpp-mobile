@@ -32,6 +32,7 @@ import ai.opencode.server.model.OpenCodeProject
 import ai.opencode.server.model.OpenCodeOutgoingAttachment
 import ai.opencode.server.model.OpenCodePendingInput
 import ai.opencode.server.model.OpenCodeTranscriptItem
+import ai.opencode.server.retry.RequestIdempotency
 import ai.opencode.server.retry.TransportFailure
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -51,6 +52,7 @@ class SessionFeatureTestsFailedSends {
         kept: UndeliveredPrompts = UndeliveredPrompts(),
         attempts: LockIsolated<List<Pair<String, OpenCodeDelivery>>>,
         serverHasIt: LockIsolated<Boolean> = LockIsolated(false),
+        promptIdempotency: RequestIdempotency = RequestIdempotency.Idempotent,
         moveSession: suspend (sessionID: String, directory: String) -> Unit = { _, _ -> },
         attempt: (Int) -> Unit,
     ): TestStore<State, Action> = store(state) {
@@ -68,6 +70,7 @@ class SessionFeatureTestsFailedSends {
                 listOf(OpenCodeTranscriptItem.UserText(id = messageID, text = "hello"))
             },
             pendingInputs = { _, _ -> emptyList() },
+            promptSendIdempotency = { promptIdempotency },
             getSession = { _, _ -> awaitCancellation() },
             transcript = { _, _, _ -> awaitCancellation() },
             runningShells = { _, _ -> emptyList() },
@@ -165,6 +168,25 @@ class SessionFeatureTestsFailedSends {
         assertEquals("No further POST", tried, attempts.value.size)
         assertTrue(store.state.failedSends.isEmpty())
         assertEquals(listOf(OpenCodeTranscriptItem.UserText(id = sentID, text = "hello")), store.state.items)
+        h.skipInFlightEffects()
+    }
+
+    @Test fun anAmbiguousPromptPostToATextOnlyServerIsNotRetriedAutomatically() = sessionTest { h ->
+        val session = testSession()
+        val attempts = LockIsolated(listOf<Pair<String, OpenCodeDelivery>>())
+        val store = h.failedSendStore(
+            h.makeState(session = session, draft = "hello"),
+            attempts = attempts,
+            promptIdempotency = RequestIdempotency.Unsafe,
+        ) {
+            throw OpenCodeClientError.unreachable(TransportFailure.Interrupted)
+        }
+        store.exhaustive = false
+
+        store.send(Action.SendTapped)
+        store.receive(Action.PromptFailed::class)
+        assertEquals("A send that cannot be deduped is posted once", 1, attempts.value.size)
+        assertEquals(listOf(sentID), store.state.failedSends.map { it.id })
         h.skipInFlightEffects()
     }
 

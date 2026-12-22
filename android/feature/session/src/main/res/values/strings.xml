@@ -10,6 +10,8 @@
     <string name="session_background_work_show_shell_label">Show the shell’s output</string>
     <!-- Goal capsule and panel -->
     <string name="session_goal_show_label">Show the goal</string>
+    <!-- Codex++ server that lists no models -->
+    <string name="session_codexplus_no_models">This desktop didn’t offer any models to this device. Pair it with full access, or open a thread on the desktop first.</string>
     <string name="session_goal_following">Following goal</string>
     <string name="session_goal_paused">Goal paused</string>
     <string name="session_goal_reached">Goal reached</string>

@@ -214,6 +214,7 @@ class AgentFileChecks(
             reference: AgentFileReference,
             client: OkHttpClient = AgentFileLoader.client(),
         ): Result {
+            if (server.isCodexPlus) return Result.Found(reference)
             val target = reference.target(directory) ?: return Result.Found(reference)
             if (!AgentImagePlan.isInside(target, directory)) {
                 val found = try {

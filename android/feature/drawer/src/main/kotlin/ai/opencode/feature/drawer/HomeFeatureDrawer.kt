@@ -128,7 +128,12 @@ internal fun HomeFeature.reduceDrawer(state: State, action: Action): HomeReduced
             action.result.getOrNull()?.let { items ->
                 s = s.publishingTranscript(action.sessionID, items).persistingTranscriptCache(action.sessionID)
             }
-            return Reduced(s, Effect.send(Action.detail(SessionFeature.Action.TranscriptResponse(action.sessionID, action.result, action.pageCursor))))
+            val error = action.result.exceptionOrNull() as? OpenCodeClientError
+            val rejected = s.server.isCodexPlus && error != null && error.statusCode in listOf(401, 403)
+            return Reduced(s, Effect.merge(
+                Effect.send(Action.detail(SessionFeature.Action.TranscriptResponse(action.sessionID, action.result, action.pageCursor))),
+                if (rejected) Effect.send(Action.EventStreamFailed(error!!)) else Effect.none(),
+            ))
         }
 
         is Action.SessionNavigationReady -> {

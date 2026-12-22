@@ -145,6 +145,17 @@ private fun HomeFeature.homeReducers(): Reducer<State, Action> = combine(
         val detailAction = (action as? Action.SessionDetail)?.action as? PresentationAction.Presented
         if (detailAction?.action is SessionFeature.Action.FamilyPicked) Reduced(state.rememberingSession()) else Reduced(state)
     },
+    Reducer { state, action ->
+        val presented = (action as? Action.SessionDetail)?.action as? PresentationAction.Presented
+        val refresh = presented?.action as? SessionFeature.Action.RefreshResponse
+        val detail = state.sessionDetail
+        val error = if (state.server.isCodexPlus && refresh != null &&
+            detail?.session?.id == refresh.sessionID && detail.refresh?.id == refresh.requestID
+        ) refresh.result.exceptionOrNull() as? ai.opencode.server.OpenCodeClientError else null
+        Reduced(state, if (error != null && error.statusCode in listOf(401, 403)) {
+            Effect.send(Action.EventStreamFailed(error))
+        } else Effect.none())
+    },
     detailReducer().homeChildrenObservers(this),
     // Whatever replaced the detail an uncached tap's read belongs to (New Session, a voice draft,
     // Catch Up, a deletion, another tap) ends it.

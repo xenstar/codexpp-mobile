@@ -45,10 +45,13 @@ import java.net.NoRouteToHostException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownServiceException
+import java.security.cert.CertificateException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLProtocolException
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
 import kotlin.time.Duration
@@ -207,6 +210,36 @@ class RetryPolicyTests {
         assertNull(TransportFailure.ofUrlErrorCode(UrlErrorCode.SERVER_CERTIFICATE_UNTRUSTED))
         assertNull(TransportFailure.ofUrlErrorCode(UrlErrorCode.BAD_URL))
         assertNull(TransportFailure.of(CancellationException()))
+    }
+
+    @Test
+    fun aTLSTransportFailureAfterTheHandshakeMayHaveReachedTheServer() {
+        // Conscrypt reports a failed record after the request was written as an
+        // SSLProtocolException ("... BAD_DECRYPT ..."): it is a lost connection, not unsent.
+        val midResponse = SSLProtocolException(
+            "Read error: ssl=0x1: Failure in SSL library, usually a protocol error error:1e000065:Cipher functions:OPENSSL_internal:BAD_DECRYPT",
+        )
+        assertEquals(UrlErrorCode.NETWORK_CONNECTION_LOST, UrlErrorCode.fromThrowable(midResponse))
+        assertEquals(TransportFailure.Interrupted, TransportFailure.of(midResponse))
+        val lost = OpenCodeClientError.unreachable(TransportFailure.of(midResponse)!!)
+        assertTrue(lost.mayHaveReachedServer)
+        assertEquals(RetryVerdict.Transient(null), lost.retryVerdict(RequestIdempotency.Idempotent))
+        // A mutation whose answer was cut off is read back, never blindly sent again.
+        assertEquals(RetryVerdict.Permanent, lost.retryVerdict(RequestIdempotency.Unsafe))
+
+        // A pin mismatch or handshake failure was refused before the request was sent.
+        val pinMismatch = SSLHandshakeException("Certificate pin mismatch").apply {
+            initCause(CertificateException("The server certificate does not match the Codex++ pairing pin."))
+        }
+        assertEquals(UrlErrorCode.SERVER_CERTIFICATE_UNTRUSTED, UrlErrorCode.fromThrowable(pinMismatch))
+        // A rejected certificate is permanent, not a retried transport failure.
+        assertNull(TransportFailure.of(pinMismatch))
+        assertEquals(
+            RetryVerdict.Permanent,
+            OpenCodeClientError(OpenCodeClientError.UNREACHABLE_MESSAGE).copy(urlErrorCode = UrlErrorCode.SERVER_CERTIFICATE_UNTRUSTED)
+                .retryVerdict(RequestIdempotency.Unsafe),
+        )
+        assertEquals(TransportFailure.NotSent, TransportFailure.of(SSLHandshakeException("Handshake failed")))
     }
 
     @Test

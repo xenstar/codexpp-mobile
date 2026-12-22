@@ -25,6 +25,7 @@ import ai.opencode.feature.system.share.ShareInboxClient
 import ai.opencode.feature.voice.VoiceSessionBoard
 import ai.opencode.feature.voice.VoiceSessionBoardClient
 import ai.opencode.server.OpenCodeClient
+import ai.opencode.server.OpenCodeClientError
 import ai.opencode.server.OpenCodeServerEvent
 import ai.opencode.server.OpenCodeServer
 import ai.opencode.server.ServerLinkClient
@@ -126,7 +127,7 @@ internal fun HomeFeature.reduceConnection(state: State, action: Action): HomeRed
 
     is Action.EventStreamFailed -> {
         val s = state.unsettlingNotices()
-        Reduced(s, requestsDisconnected(s))
+        Reduced(s, Effect.merge(requestsDisconnected(s), Effect.cancel(HomeFeature.CancelID.SnapshotRetry), Effect.cancel(HomeFeature.CancelID.Refresh)))
     }
 
     Action.ConnectionLost -> {
@@ -451,6 +452,14 @@ internal fun HomeFeature.refreshSnapshot(state: State): HomeReduced {
                 client.homeSnapshot(server).also { LabMarks.mark("home_snapshot_response") }
             } catch (cancellation: CancellationException) {
                 throw cancellation
+            } catch (error: OpenCodeClientError) {
+                if (!currentCoroutineContext().isActive) return@run
+                if (server.isCodexPlus && error.statusCode in listOf(401, 403)) {
+                    send(Action.EventStreamFailed(error))
+                } else {
+                    send(Action.SnapshotFailed)
+                }
+                return@run
             } catch (_: Exception) {
                 if (!currentCoroutineContext().isActive) return@run
                 send(Action.SnapshotFailed)

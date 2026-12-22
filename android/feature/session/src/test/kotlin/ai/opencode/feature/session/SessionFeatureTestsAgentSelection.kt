@@ -9,6 +9,7 @@ import ai.opencode.core.store.Store
 import ai.opencode.core.store.TestStore
 import ai.opencode.core.testing.TestIsolationRule
 import ai.opencode.core.ui.OpenCodeAppTheme
+import ai.opencode.feature.composer.AgentMenuEmpty
 import ai.opencode.feature.composer.PendingPrompt
 import ai.opencode.feature.session.FailedSendsSupport.expectOptimisticSend
 import ai.opencode.feature.session.FailedSendsSupport.sentID
@@ -24,6 +25,7 @@ import ai.opencode.feature.session.SessionTestSupport.testServer
 import ai.opencode.feature.session.SessionTestSupport.testSession
 import ai.opencode.server.OpenCodeClient
 import ai.opencode.server.OpenCodeClientError
+import ai.opencode.server.OpenCodeProtocol
 import ai.opencode.server.model.OpenCodeAutocompleteAgent
 import ai.opencode.server.model.OpenCodeModel
 import ai.opencode.server.model.OpenCodeModelCatalog
@@ -88,14 +90,27 @@ class SessionFeatureTestsAgentSelection {
 
     private fun agentSession(agent: String? = "build", id: String = "ses_1"): OpenCodeSession = testSession(id = id, agent = agent)
 
-    /** `$0.session?.agent = x; $0.familySessions[0].agent = x`. */
+    /** `$0.session?.agent = x; $0.familySessions[0].agent = x`; the session's waiting pick is done. */
     private fun State.withAgent(agent: String): State = copy(
         session = session?.copy(agent = agent),
         familySessions = familySessions.mapIndexed { index, session -> if (index == 0) session.copy(agent = agent) else session },
+        agentSelection = agentSelection.copy(
+            waitingPicks = session?.id?.let { agentSelection.waitingPicks - it } ?: agentSelection.waitingPicks,
+        ),
     )
 
-    /** `$0.agentSelection.listedDirectory = .init(directory: $0.effectiveDirectory)`. */
-    private fun State.listed(): State = copy(agentSelection = agentSelection.copy(listedDirectory = ListedDirectory(effectiveDirectory)))
+    /** A pick this run that the server has not been told about yet. */
+    private fun State.agentPickWaiting(sessionID: String, agent: String): State =
+        copy(agentSelection = agentSelection.copy(waitingPicks = agentSelection.waitingPicks + (sessionID to agent)))
+
+    /** `$0.agentSelection.listedDirectory = .init(directory: $0.effectiveDirectory)` (and the answer was for it). */
+    private fun State.listed(): State = copy(
+        agentSelection = agentSelection.copy(
+            listedDirectory = ListedDirectory(effectiveDirectory),
+            answeredDirectory = ListedDirectory(effectiveDirectory),
+            answerFailed = false,
+        ),
+    )
 
     /** `$0.promptStates[sentID]?.admission = .admitted`. */
     private fun State.admitted(): State = copy(
@@ -181,7 +196,9 @@ class SessionFeatureTestsAgentSelection {
         store.receive({ it is Action.AgentsResponse && it.result.isSuccess }, "agentsResponse.success") {
             it.withPrimaryAgents(first).listed()
         }
-        store.send(Action.AgentsChanged) { it.copy(agentSelection = it.agentSelection.copy(listedDirectory = null)) }
+        store.send(Action.AgentsChanged) {
+            it.copy(agentSelection = it.agentSelection.copy(listedDirectory = null, answeredDirectory = null, answerFailed = false))
+        }
         store.receive(Action.AgentsRequested)
         store.receive({ it is Action.AgentsResponse && it.result.isSuccess }, "agentsResponse.success") {
             it.withPrimaryAgents(all).listed()
@@ -202,8 +219,51 @@ class SessionFeatureTestsAgentSelection {
             )
         }
         store.send(Action.AgentsRequested)
-        store.receive({ it is Action.AgentsResponse && it.result.isFailure }, "agentsResponse.failure")
+        store.receive({ it is Action.AgentsResponse && it.result.isFailure }, "agentsResponse.failure") {
+            it.copy(
+                agentSelection = it.agentSelection.copy(
+                    answeredDirectory = ListedDirectory(it.effectiveDirectory),
+                    answerFailed = true,
+                ),
+            )
+        }
         assertEquals(agentsAttempts, tries.value)
+        assertEquals(AgentMenuEmpty.failed, store.state.agentMenuEmpty)
+    }
+
+    /** A server that lists no agents is an answer: the menu says so instead of loading forever. */
+    @Test fun anEmptyAgentsAnswerIsRememberedForTheMenu() = sessionTest { h ->
+        val store = h.store(h.makeState(session = agentSession())) {
+            this[Clock] = ImmediateClock()
+            this[OpenCodeClient] = this[OpenCodeClient].copy(primaryAgents = { _, _ -> emptyList() })
+        }
+        assertEquals(AgentMenuEmpty.loading, store.state.agentMenuEmpty)
+        store.send(Action.AgentsRequested)
+        store.receive({ it is Action.AgentsResponse && it.result.isSuccess }, "agentsResponse.success") {
+            it.copy(agentSelection = it.agentSelection.copy(answeredDirectory = ListedDirectory(it.effectiveDirectory)))
+        }
+        assertEquals(AgentMenuEmpty.none, store.state.agentMenuEmpty)
+        assertTrue(store.state.primaryAgents.isEmpty())
+    }
+
+    /** With no list shown, a failed read is remembered too: the menu says it failed. */
+    @Test fun aFailedAgentsAnswerMarksTheMenuAsFailed() = sessionTest { h ->
+        val store = h.store(h.makeState(session = agentSession())) {
+            this[Clock] = ImmediateClock()
+            this[OpenCodeClient] = this[OpenCodeClient].copy(
+                primaryAgents = { _, _ -> throw OpenCodeClientError("offline") },
+            )
+        }
+        store.send(Action.AgentsRequested)
+        store.receive({ it is Action.AgentsResponse && it.result.isFailure }, "agentsResponse.failure") {
+            it.copy(
+                agentSelection = it.agentSelection.copy(
+                    answeredDirectory = ListedDirectory(it.effectiveDirectory),
+                    answerFailed = true,
+                ),
+            )
+        }
+        assertEquals(AgentMenuEmpty.failed, store.state.agentMenuEmpty)
     }
 
     /**
@@ -244,7 +304,7 @@ class SessionFeatureTestsAgentSelection {
         store.send(Action.AgentsResponse(Result.success(agents))) { it.withPrimaryAgents(agents).listed() }
         assertEquals(agents, store.state.knownPrimaryAgents)
         assertEquals("Build", store.state.currentAgentName)
-        store.send(Action.AgentPicked("plan"))
+        store.send(Action.AgentPicked("plan")) { it.agentPickWaiting("ses_1", "plan") }
         assertEquals(mapOf("ses_1" to "plan"), store.state.sessionAgents)
         assertEquals("Plan", store.state.currentAgentName)
         assertEquals("plan", store.state.sendAgent)
@@ -259,7 +319,7 @@ class SessionFeatureTestsAgentSelection {
     @Test fun aPickedAgentIsAppliedOnceBeforeThePrompt() = sessionTest { h ->
         val calls = LockIsolated(listOf<String>())
         val store = h.agentStore(h.makeState(session = agentSession(), draft = "hello"), calls = calls)
-        store.send(Action.AgentPicked("plan"))
+        store.send(Action.AgentPicked("plan")) { it.agentPickWaiting("ses_1", "plan") }
         assertEquals(mapOf("ses_1" to "plan"), store.state.sessionAgents)
         store.send(Action.SendTapped) { it.expectOptimisticSend() }
         store.receive(Action.AgentApplied(sessionID = "ses_1", agent = "plan")) { it.withAgent("plan") }
@@ -279,7 +339,7 @@ class SessionFeatureTestsAgentSelection {
         state.agentSelection.sessionAgents.set(mapOf("ses_1" to "plan"))
         val store = h.agentStore(state, calls = calls)
         assertNull(store.state.sendAgent)
-        store.send(Action.AgentPicked("build"))
+        store.send(Action.AgentPicked("build")) { it.agentPickWaiting("ses_1", "build") }
         assertEquals(mapOf("ses_1" to "build"), store.state.sessionAgents)
         store.send(Action.SendTapped) { it.expectOptimisticSend() }
         store.receive(Action.AgentApplied(sessionID = "ses_1", agent = "build")) { it.withAgent("build") }
@@ -382,7 +442,7 @@ class SessionFeatureTestsAgentSelection {
         assertTrue(calls.value.contains("agent ses_1 plan"))
 
         // A newer pick waits; Move to Queue takes it along.
-        store.send(Action.AgentPicked("build"))
+        store.send(Action.AgentPicked("build")) { it.agentPickWaiting("ses_1", "build") }
         assertEquals(mapOf("ses_1" to "build"), store.state.sessionAgents)
         store.exhaustive = false
         store.send(Action.PendingInputMoveToQueueTapped(sentID))
@@ -415,6 +475,54 @@ class SessionFeatureTestsAgentSelection {
         store.receive(Action.PendingInputsRequested(sessionID = "ses_new"))
         assertEquals(listOf("agent ses_new plan", "prompt hello steer"), calls.value)
         h.skipInFlightEffects()
+    }
+
+    /**
+     * Codex++ reports the desktop's permission mode as the session's agent. A pick this run is
+     * still waiting to apply outranks it; once applied, the composer follows the desktop again
+     * (a later desktop change is shown, not switched back).
+     */
+    @Test fun aCodexPlusPickWaitsForItsSendThenTheDesktopModeWins() = sessionTest { h ->
+        val codexPlus = h.makeState(session = agentSession("auto"))
+        val state = codexPlus.copy(server = codexPlus.server.copy(protocol = OpenCodeProtocol.CodexPlus))
+        val store = h.agentStore(state, calls = LockIsolated(listOf<String>()))
+        store.send(Action.AgentPicked("full-access")) { it.agentPickWaiting("ses_1", "full-access") }
+        assertEquals("full-access", store.state.currentAgentID)
+        assertEquals("full-access", store.state.sendAgent)
+        // A read that arrives while the pick still waits keeps it.
+        val read = h.state { store.state.updateObservedSession(agentSession("auto")) }
+        assertEquals("full-access", h.state { read.currentAgentID })
+        assertEquals("full-access", h.state { read.sendAgent })
+        // Applied: the pick is no longer remembered.
+        var after = h.state { read.agentApplied("full-access", "ses_1") }
+        assertEquals("full-access", h.state { after.currentAgentID })
+        assertNull(h.state { after.sendAgent })
+        assertTrue(h.state { after.sessionAgents.isEmpty() })
+        // The desktop changes the mode: the composer shows it and the next send leaves it alone.
+        after = h.state { after.updateObservedSession(agentSession("auto")) }
+        assertEquals("auto", h.state { after.currentAgentID })
+        assertNull(h.state { after.sendAgent })
+    }
+
+    /** A Codex++ pick remembered from an earlier run no longer outranks the desktop's mode. */
+    @Test fun aRememberedCodexPlusPickFromAnEarlierRunGivesWayToTheDesktop() = sessionTest { h ->
+        val codexPlus = h.makeState(session = agentSession("auto"))
+        val state = codexPlus.copy(server = codexPlus.server.copy(protocol = OpenCodeProtocol.CodexPlus))
+        state.agentSelection.sessionAgents.set(mapOf("ses_1" to "full-access"))
+        assertEquals("full-access", h.state { state.currentAgentID })
+        val after = h.state { state.updateObservedSession(agentSession("auto")) }
+        assertEquals("auto", h.state { after.currentAgentID })
+        assertNull(h.state { after.sendAgent })
+        assertTrue(h.state { after.sessionAgents.isEmpty() })
+    }
+
+    /** Stock servers keep honouring a remembered pick over the agent their session last ran with. */
+    @Test fun aStockServerStillHonoursARememberedPick() = sessionTest { h ->
+        val state = h.makeState(session = agentSession("build"))
+        state.agentSelection.sessionAgents.set(mapOf("ses_1" to "plan"))
+        val after = h.state { state.updateObservedSession(agentSession("build")) }
+        assertEquals("plan", h.state { after.currentAgentID })
+        assertEquals("plan", h.state { after.sendAgent })
     }
 
     private val zen = OpenCodeModel(modelID = "big-pickle", providerID = "opencode", name = "Big Pickle")

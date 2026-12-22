@@ -65,6 +65,10 @@ internal fun beginNewServer(state: AppFeature.State): AppFeature.State {
         preferredURLs = emptyList(),
         serverName = "",
         headers = emptyList(),
+        // A new manual entry is always a stock OpenCode server: never inherit a Codex++ pairing.
+        protocol = ai.opencode.server.OpenCodeProtocol.OpenCode,
+        certificateFingerprint = null,
+        codexPlusRole = null,
     )
 }
 

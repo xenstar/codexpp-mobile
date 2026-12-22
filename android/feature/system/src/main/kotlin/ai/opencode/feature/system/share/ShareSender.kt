@@ -88,6 +88,8 @@ sealed class ShareSendFailure : Exception() {
     data object UploadsUnsupported : ShareSendFailure()
     /** The server refused (401, or another status not worth repeating). */
     data class Rejected(val status: Int) : ShareSendFailure()
+    /** The server's protocol does not expose the stock share routes. */
+    data object Unsupported : ShareSendFailure()
 }
 
 /**
@@ -127,6 +129,7 @@ class ShareSender(
 
     /** Sends [request]; returns the session it went to. Throws [ShareSendFailure]. */
     suspend fun send(request: ShareSendRequest): String {
+        if (server.isCodexPlus) throw ShareSendFailure.Unsupported
         val total = request.files.sumOf { it.size }
         if (total > MAXIMUM_FILE_BYTES) throw ShareSendFailure.TooLarge
         // Files get time to upload on top of the retry budget.

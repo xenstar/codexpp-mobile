@@ -100,6 +100,11 @@ data class ModelPickerState(
     val showsAllModels: Boolean = false,
     /** This server's remembered labels (`modelDisplayNamesByServer[server.persistenceID]`). */
     val modelDisplayNames: ModelDisplayNames = ModelDisplayNames(),
+    /**
+     * Why an empty catalogue is empty, when the caller knows: the picker's empty state says this
+     * instead of the stock "connect a provider" message.
+     */
+    val emptyMessage: String? = null,
 ) {
     /** Resolve a label without borrowing another provider's capabilities. */
     val currentModelName: String

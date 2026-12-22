@@ -6,6 +6,7 @@ import ai.opencode.core.dependencies.dependency
 import ai.opencode.core.sharing.SharedKey
 import ai.opencode.core.sharing.shared
 import ai.opencode.feature.settings.ConnectionStatus
+import ai.opencode.server.OpenCodeClient
 import ai.opencode.server.OpenCodeServer
 import ai.opencode.server.OpenCodeTransport
 import ai.opencode.server.ServerLinkClient
@@ -65,7 +66,18 @@ class ConnectionProbeClient(
     companion object Key : DependencyKey<ConnectionProbeClient> {
         override val liveValue: ConnectionProbeClient by lazy {
             ConnectionProbeClient(
-                check = { server -> liveCheck(dependency(ServerLinkClient).resolve(server)) },
+                check = { server ->
+                    val target = dependency(ServerLinkClient).resolve(server)
+                    if (target.isCodexPlus) {
+                        // Codex++ answers /api/me with its own bearer auth and certificate pin.
+                        val start = System.nanoTime()
+                        dependency(OpenCodeClient).health(target)
+                        val elapsed = (System.nanoTime() - start) / 1_000_000.0
+                        Answer(max(1, elapsed.roundToInt()), version = null)
+                    } else {
+                        liveCheck(target)
+                    }
+                },
                 reverseName = { address -> withContext(Dispatchers.IO) { reverseLookup(address) } },
             )
         }

@@ -364,6 +364,7 @@ class ServerVoiceClient(
 
         override val liveValue: ServerVoiceClient = ServerVoiceClient(
             checkSupport = { server ->
+                if (server.isCodexPlus) return@ServerVoiceClient ServerVoiceSupport.unsupported
                 val request = makeRequest(server, "/openapi.json")
                 if (request == null) {
                     ServerVoiceSupport.unknown
@@ -383,6 +384,7 @@ class ServerVoiceClient(
                 }
             },
             models = models@{ server ->
+                if (server.isCodexPlus) return@models emptyList()
                 val request = makeRequest(server, ServerVoiceModels.routePath) ?: return@models null
                 val response = try {
                     send(request, 10)
@@ -400,6 +402,7 @@ class ServerVoiceClient(
                 }
             },
             createSession = { server, sessionRequest ->
+                if (server.isCodexPlus) throw ServerVoiceError.UnsupportedRoute
                 val body = sessionRequest.json.encodedBytes()
                 val request = makeRequest(server, ServerVoiceSupportDetector.routePath, method = "POST", body = body)
                     ?: throw ServerVoiceError.InvalidServerURL

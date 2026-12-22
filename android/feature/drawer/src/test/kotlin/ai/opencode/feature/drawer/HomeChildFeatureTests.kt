@@ -16,6 +16,7 @@ import ai.opencode.server.EventStreamOverflow
 import ai.opencode.server.OpenCodeClient
 import ai.opencode.server.OpenCodeClientError
 import ai.opencode.server.OpenCodeServer
+import ai.opencode.server.OpenCodeProtocol
 import ai.opencode.server.OpenCodeServerEvent
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.consumeAsFlow
@@ -39,6 +40,34 @@ class HomeChildFeatureTests {
     @get:Rule val isolation = TestIsolationRule()
 
     private val server = OpenCodeServer(url = "https://home.example", username = "", password = "")
+
+    @Test fun codexDeniedReadStopsTheConnectionLoop() = runTest {
+        for (status in listOf(401, 403)) {
+            val codex = server.copy(protocol = OpenCodeProtocol.CodexPlus)
+            val clock = TestClock()
+            var subscriptions = 0
+            val denied = OpenCodeClientError("Denied", statusCode = status)
+            val state = HomeConnectionFeature.State(server = codex, isStreaming = true)
+            val store = TestStore(state, HomeConnectionFeature(), this) {
+                this[Clock] = clock
+                this[OpenCodeClient] = this[OpenCodeClient].copy(events = {
+                    subscriptions++
+                    flow { throw denied }
+                })
+            }
+            store.send(HomeConnectionFeature.Action.NetworkRerouted)
+            store.receive(HomeConnectionFeature.Action.EventStreamFailed(denied)) {
+                it.copy(connectionErrorMessage = "Denied", credentialsRejected = true,
+                    connectionStatus = HomeConnectionFeature.State.ConnectionStatus.disconnected,
+                    isEventStreamLive = false)
+            }
+            store.send(HomeConnectionFeature.Action.NetworkRerouted)
+            store.send(HomeConnectionFeature.Action.RetryConnectionTapped)
+            clock.advance(120.seconds)
+            store.finish()
+            assertEquals(1, subscriptions)
+        }
+    }
 
     @Test fun turningNotificationsOnAsksPermissionThenTellsTheServer() = runTest {
         for (permission in listOf(NotificationPermission.Enabled, NotificationPermission.Disabled)) {

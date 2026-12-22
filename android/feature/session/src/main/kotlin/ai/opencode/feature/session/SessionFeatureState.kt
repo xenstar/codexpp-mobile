@@ -585,6 +585,7 @@ fun State.updateObservedSession(fresh: OpenCodeSession): State {
     val observed = fresh.keepingFirstPrompt(session)
     var next = this
     if (observed.revertMessageID == null) next = next.clearUntouchedUndoDraft()
+    if (next.server.isCodexPlus) next = next.adoptDesktopAgent(observed)
     next = next.copy(session = observed)
     val index = next.familySessions.indexOfFirst { it.id == observed.id }
     if (index >= 0) next = next.copy(familySessions = next.familySessions.toMutableList().also { it[index] = observed })

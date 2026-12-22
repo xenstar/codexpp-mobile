@@ -1,6 +1,7 @@
 package ai.opencode.feature.drawer.icons
 
 import ai.opencode.server.OpenCodeServer
+import ai.opencode.server.OpenCodeProtocol
 import ai.opencode.server.model.OpenCodeProject
 import ai.opencode.server.model.OpenCodeProjectIcon
 import java.io.IOException
@@ -281,6 +282,9 @@ class ProjectIconRenderTests {
         assertNull(externalBuilt?.first?.header("Authorization"))
         assertNull(externalBuilt?.first?.header("CF-Access-Client-Id"))
         assertNull(ProjectIconLoader.buildURLRequest("//evil.example.com/icon.svg", server))
+        val codex = server.copy(protocol = OpenCodeProtocol.CodexPlus)
+        assertNull(ProjectIconLoader.buildURLRequest("/project/icon.png", codex))
+        assertEquals(false, ProjectIconLoader.buildURLRequest("https://opencode.ai/favicon.svg", codex)?.second)
         val schemeRelativeReq = ProjectIconRequest(server = server, projectID = "prj_1", source = "//evil.example.com/icon.svg?v=1")
         assertFalse(schemeRelativeReq.isVersioned)
         assertEquals("//evil.example.com/icon.svg?v=1", schemeRelativeReq.resolvedURLString)

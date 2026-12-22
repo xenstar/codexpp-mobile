@@ -77,6 +77,16 @@ object AgentPickerSharedKeys {
     val knownPrimaryAgents = ai.opencode.server.ServerSharedKeys.knownPrimaryAgents
 }
 
+/** What the agent menu has to say when there are no agents to list. */
+enum class AgentMenuEmpty {
+    /** Nothing has answered yet: the menu shows the loading row. */
+    loading,
+    /** The server answered and listed none: the menu says so instead of loading forever. */
+    none,
+    /** The read failed: the menu says that. */
+    failed,
+}
+
 /**
  * The agent chip beside the model chip, only while Agent Selection is on ([isEnabled]). [isFolded]
  * hides it as the composer folds.
@@ -92,6 +102,7 @@ fun ComposerAgentChip(
     modifier: Modifier = Modifier,
     isFolded: Boolean = false,
     targetDrop: Dp = 0.dp,
+    empty: AgentMenuEmpty = AgentMenuEmpty.loading,
 ) {
     if (!isEnabled) return
     AgentChip(
@@ -103,6 +114,7 @@ fun ComposerAgentChip(
         modifier = if (isFolded) modifier.alpha(0f).clearAndSetSemantics {} else modifier,
         enabled = !isFolded,
         targetDrop = targetDrop,
+        empty = empty,
     )
 }
 
@@ -120,6 +132,7 @@ fun AgentChip(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     targetDrop: Dp = 0.dp,
+    empty: AgentMenuEmpty = AgentMenuEmpty.loading,
 ) {
     var open by remember { mutableStateOf(false) }
     var closedAt by remember { mutableLongStateOf(0L) }
@@ -159,6 +172,7 @@ fun AgentChip(
                 open = open,
                 agents = agents,
                 currentID = currentID,
+                empty = empty,
                 onDismiss = {
                     open = false
                     closedAt = SystemClock.uptimeMillis()
@@ -178,6 +192,7 @@ private fun AgentMenu(
     open: Boolean,
     agents: List<OpenCodeAutocompleteAgent>,
     currentID: String?,
+    empty: AgentMenuEmpty,
     onDismiss: () -> Unit,
     onPick: (String) -> Unit,
 ) {
@@ -194,7 +209,12 @@ private fun AgentMenu(
         },
     ) {
         if (agents.isEmpty()) {
-            AgentMenuRow(stringResource(R.string.composer_agent_loading), isOn = false, enabled = false) {}
+            val message = when (empty) {
+                AgentMenuEmpty.loading -> stringResource(R.string.composer_agent_loading)
+                AgentMenuEmpty.none -> stringResource(R.string.composer_agent_none)
+                AgentMenuEmpty.failed -> stringResource(R.string.composer_agent_load_failed)
+            }
+            AgentMenuRow(message, isOn = false, enabled = false) {}
         }
         for (agent in agents) {
             AgentMenuRow(agent.displayName, isOn = agent.id == currentID, enabled = true) {

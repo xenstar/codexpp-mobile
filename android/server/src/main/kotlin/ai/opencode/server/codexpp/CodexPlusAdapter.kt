@@ -1,0 +1,1580 @@
+package ai.opencode.server.codexpp
+
+import ai.opencode.core.dependencies.DependencyValues
+import ai.opencode.core.dependencies.asContextElement
+import ai.opencode.core.log.AppLog
+import ai.opencode.server.OpenCodeClientError
+import ai.opencode.server.OpenCodePairingLink
+import ai.opencode.server.OpenCodeProtocol
+import ai.opencode.server.OpenCodeServer
+import ai.opencode.server.OpenCodeServerEvent
+import ai.opencode.server.ServerLinkStore
+import ai.opencode.server.live.CursorPayload
+import ai.opencode.server.live.TranscriptContextCapture
+import ai.opencode.server.internal.WireJson
+import ai.opencode.server.model.OpenCodeAutocompleteAgent
+import ai.opencode.server.model.OpenCodeContextReading
+import ai.opencode.server.model.OpenCodeDelivery
+import ai.opencode.server.model.OpenCodeFileReference
+import ai.opencode.server.model.OpenCodeHomeSnapshot
+import ai.opencode.server.model.OpenCodeImageAttachment
+import ai.opencode.server.model.OpenCodeJSONValue
+import ai.opencode.server.model.OpenCodeModel
+import ai.opencode.server.model.OpenCodeModelCatalog
+import ai.opencode.server.model.OpenCodeModelRef
+import ai.opencode.server.model.OpenCodeOutgoingAttachment
+import ai.opencode.server.model.OpenCodePendingRequests
+import ai.opencode.server.model.OpenCodePermissionReply
+import ai.opencode.server.model.OpenCodePermissionRequest
+import ai.opencode.server.model.OpenCodeProject
+import ai.opencode.server.model.OpenCodeRunError
+import ai.opencode.server.model.OpenCodeSession
+import ai.opencode.server.model.OpenCodeSessionFamily
+import ai.opencode.server.model.OpenCodeSessionPage
+import ai.opencode.server.model.OpenCodeSessionPageRequest
+import ai.opencode.server.model.OpenCodeToolCall
+import ai.opencode.server.model.OpenCodeTranscriptFile
+import ai.opencode.server.model.OpenCodeTranscriptItem
+import ai.opencode.server.model.OpenCodeTranscriptPage
+import ai.opencode.server.model.ProjectMark
+import ai.opencode.server.model.SessionTitle
+import ai.opencode.server.model.trimmedWhitespace
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
+import java.time.Instant
+import java.time.format.DateTimeParseException
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
+
+/**
+ * Codex++ remote-control protocol behind the existing OpenCode client value surface.
+ *
+ * The adapter owns only the desktop app's documented mobile routes. Stock OpenCode routes and
+ * transports stay untouched; the live transport guard rejects accidental cross-protocol use.
+ */
+object CodexPlusAdapter {
+    private data class ThreadRow(val raw: JsonObject, val session: OpenCodeSession, val active: Boolean)
+    private data class ThreadPage(val rows: List<ThreadRow>, val nextCursor: String?)
+    private data class CodexTurn(val id: String, val items: List<JsonObject>, val error: String?)
+    private data class ThreadView(
+        val threadId: String,
+        val title: String?,
+        val preview: String?,
+        val cwd: String,
+        val model: OpenCodeModelRef?,
+        val effort: String?,
+        val permissionMode: String?,
+        val runtime: String?,
+        val truncatedTurns: Int,
+        val earlierCursor: String?,
+        val turns: List<CodexTurn>,
+        val requests: List<JsonObject>,
+    )
+    private data class HistoryCursor(val before: String, val earlier: String?, val end: Int? = null)
+
+    /** One fetched older-history batch; pages inside it are served from here instead of refetching. */
+    private data class HistoryFeed(
+        val before: String,
+        val earlier: String?,
+        val turns: List<CodexTurn>,
+        val earlierCursor: String?,
+        val truncatedTurns: Int,
+    )
+
+    /** The model string the Codex++ server knows each catalog entry by (ids need not be `p/id`). */
+    private val modelRawKeys = ConcurrentHashMap<String, String>()
+
+    /**
+     * Older-history batches, newest used last. The stock client asks for one small page at a time
+     * and expects the cursor chain to stay cheap; Codex++ answers with up to 40 whole turns, which
+     * can be far more rows than the transcript window steps through. Holding the batch lets the
+     * adapter hand back bounded pages without re-downloading the same 40 turns for each one.
+     */
+    private val historyFeeds = object : LinkedHashMap<String, HistoryFeed>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, HistoryFeed>?): Boolean =
+            size > HISTORY_FEED_LIMIT
+    }
+    private val historyFeedLock = Any()
+
+    /**
+     * The phone's own message id for each prompt the desktop recorded under its own item id,
+     * keyed by session and desktop id. A stock server takes the client's message id, so the
+     * optimistic bubble and its echo share one id; Codex++ assigns its own, so the projection
+     * renames the desktop item back to the phone's id and the send reconciles exactly like a
+     * stock one (one row, not two).
+     */
+    private val promptAliases = object : LinkedHashMap<String, String>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > PROMPT_ALIAS_LIMIT
+    }
+    private val promptAliasLock = Any()
+
+    private fun rememberPromptAlias(key: String, recordedID: String, messageID: String) {
+        if (recordedID == messageID) return
+        synchronized(promptAliasLock) { promptAliases["$key|$recordedID"] = messageID }
+    }
+
+    private fun aliasedID(key: String?, rawID: String): String {
+        if (key == null) return rawID
+        return synchronized(promptAliasLock) { promptAliases["$key|$rawID"] } ?: rawID
+    }
+
+    /** The last thread-list projection, used to fill fields the thread view does not carry. */
+    private val knownSessions = ConcurrentHashMap<String, OpenCodeSession>()
+
+    /** One idle poller per thread: the send flow, composer commands and the background wait share it. */
+    private val idleWaitLocks = ConcurrentHashMap<String, Mutex>()
+
+    /**
+     * Thread-view reads in flight per thread. A screen refresh reads the session and the
+     * transcript side by side, and a new refresh can start before the last response is in; every
+     * caller asking about the same thread shares one request and its result.
+     */
+    private val threadViewReads = ConcurrentHashMap<String, Deferred<ThreadView>>()
+    private val sharedReads = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Last server-validated thread-sync prefix and turns per thread, newest used last. This is
+     * not a transcript cache: every read still asks the server, and a prefix change makes the
+     * stream answer with a full view (falling back to a full GET) instead of a delta.
+     */
+    private val threadSyncBaselines = object : LinkedHashMap<String, CodexPlusThreadSync.Baseline>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CodexPlusThreadSync.Baseline>?): Boolean =
+            size > THREAD_SYNC_BASELINES
+    }
+    private val threadSyncLock = Any()
+
+    suspend fun redeemPairing(link: OpenCodePairingLink): OpenCodeServer {
+        if (link.protocol != OpenCodeProtocol.CodexPlus) {
+            throw codexPlusUnsupported("This is not a Codex++ pairing link.")
+        }
+        val body = JsonObject(
+            mapOf(
+                "code" to JsonPrimitive(link.code),
+                "name" to JsonPrimitive("Codex++ Mobile (Android)"),
+            ),
+        )
+        val failures = mutableListOf<OpenCodeClientError>()
+        for (origin in link.redeemOrigins) {
+            val anonymous = OpenCodeServer(
+                url = origin,
+                username = "opencode",
+                password = "",
+                protocol = OpenCodeProtocol.CodexPlus,
+                certificateFingerprint = link.fingerprint,
+            )
+            val data = try {
+                codexPlusRequest(
+                    server = anonymous,
+                    method = "POST",
+                    path = "/api/pair",
+                    body = body,
+                    timeout = 15.seconds,
+                    followsRedirects = false,
+                    isConnectionProbe = true,
+                )
+            } catch (error: OpenCodeClientError) {
+                // A wrong code is HTTP 400 and consumes an attempt, so stop on every definite
+                // server answer except a missing Codex++ route. Only connectivity failures try
+                // the next address, and never in parallel.
+                if (error.statusCode != null && error.statusCode != 404) throw error
+                failures += error
+                continue
+            }
+            val dataObject = data as? JsonObject
+                ?: throw OpenCodeClientError("The server returned an invalid Codex++ pairing response.")
+            val token = dataObject.fieldString("token")?.takeIf { it.isNotEmpty() }
+                ?: throw OpenCodeClientError("The server did not issue a Codex++ device token.")
+            val device = dataObject["device"] as? JsonObject
+            val deviceName = device?.fieldString("name")?.trimmedWhitespace()?.ifEmpty { null }
+            val role = device?.fieldString("role")?.takeIf { it in setOf("view", "message", "full") } ?: "view"
+            // A new pairing credential must never reuse stream baselines from a previous one.
+            synchronized(threadSyncLock) { threadSyncBaselines.clear() }
+            return OpenCodeServer(
+                url = origin,
+                username = "opencode",
+                password = token,
+                // The other listed addresses stay as failover: each request applies the link's pin.
+                alternateURLs = link.redeemOrigins.filter { it != origin },
+                name = link.name?.trimmedWhitespace()?.ifEmpty { null } ?: deviceName,
+                protocol = OpenCodeProtocol.CodexPlus,
+                certificateFingerprint = link.fingerprint,
+                codexPlusRole = role,
+            )
+        }
+        throw failures.lastOrNull() ?: OpenCodeClientError("No Codex++ address in the pairing link answered.")
+    }
+
+    suspend fun health(server: OpenCodeServer) {
+        val data = codexPlusRequest(
+            server = server,
+            method = "GET",
+            path = "/api/me",
+            timeout = ServerLinkStore.probeTimeout,
+            followsRedirects = false,
+            isConnectionProbe = true,
+        )
+        if (data !is JsonObject) throw OpenCodeClientError("The server did not identify itself as Codex++.")
+    }
+
+    suspend fun homeSnapshot(server: OpenCodeServer): OpenCodeHomeSnapshot {
+        val page = requestThreadPage(server)
+        val sessions = page.rows.map(ThreadRow::session)
+        val directories = sessions.map(OpenCodeSession::directory).filter { it.isNotBlank() }.distinct()
+        return OpenCodeHomeSnapshot(
+            projects = directories.map(::projectFor),
+            sessions = sessions,
+            activeSessionIDs = page.rows.filter(ThreadRow::active).map { it.session.id }.toSet(),
+            activeSessionParents = emptyMap(),
+            nextCursor = page.nextCursor,
+            defaultDirectory = directories.firstOrNull(),
+        )
+    }
+
+    suspend fun sessionPage(
+        server: OpenCodeServer,
+        request: OpenCodeSessionPageRequest,
+        limit: Int,
+    ): OpenCodeSessionPage {
+        val (queryText, cursor) = when (request) {
+            is OpenCodeSessionPageRequest.Search -> request.text to null
+            is OpenCodeSessionPageRequest.After -> decodePageCursor(request.cursor) ?: ("" to request.cursor)
+        }
+        val page = requestThreadPage(server, query = queryText.ifEmpty { null }, cursor = cursor)
+        val next = page.nextCursor?.takeIf { page.rows.isNotEmpty() }?.let { encodePageCursor(queryText, it) }
+        return OpenCodeSessionPage(page.rows.map(ThreadRow::session), next)
+    }
+
+    suspend fun getSession(server: OpenCodeServer, sessionID: String): OpenCodeSession {
+        val view = requestThreadView(server, sessionID)
+        val known = knownSessions[sessionKey(server, sessionID)]
+        val title = view.title ?: known?.serverTitle ?: SessionTitle.placeholder
+        val preview = view.preview ?: known?.firstPrompt
+        val session = OpenCodeSession(
+            id = sessionID,
+            serverTitle = title,
+            projectID = known?.projectID ?: projectId(view.cwd),
+            directory = view.cwd.ifEmpty { known?.directory.orEmpty() },
+            updatedAt = known?.updatedAt ?: Instant.EPOCH,
+            model = view.model?.let { it.copy(variant = view.effort) } ?: known?.model,
+            agent = view.permissionMode ?: known?.agent,
+            firstPrompt = preview,
+            archivedMilliseconds = known?.archivedMilliseconds,
+        )
+        knownSessions[sessionKey(server, sessionID)] = session
+        return session
+    }
+
+    /**
+     * The newest window: whole trailing turns up to about [limit] rows, plus the page cursor for
+     * the turns before it. A turn boundary keeps the cursor chain stable while a reply streams.
+     */
+    suspend fun transcript(server: OpenCodeServer, sessionID: String, limit: Int): List<OpenCodeTranscriptItem> {
+        val view = requestThreadView(server, sessionID)
+        val key = sessionKey(server, sessionID)
+        val budget = limit.coerceAtLeast(1)
+        val turns = view.turns
+        val start = olderTurnStart(turns, turns.size, budget)
+        val items = withContext(Dispatchers.Default) {
+            turns.subList(start, turns.size).flatMap { transcriptItems(it, key = key) }
+        }
+        val next = when {
+            start > 0 -> encodeHistoryCursor(HistoryCursor(before = turns[start].id, earlier = null))
+            view.truncatedTurns > 0 || view.earlierCursor != null ->
+                encodeHistoryCursor(HistoryCursor(before = turns.firstOrNull()?.id ?: return items, earlier = view.earlierCursor))
+            else -> null
+        }
+        TranscriptContextCapture.current.current()?.record(
+            OpenCodeContextReading.Inconclusive,
+            CursorPayload(next),
+            turns.size - start,
+        )
+        return items
+    }
+
+    /**
+     * One authoritative projection: the turn or item this thread holds under [messageID]. A
+     * missing id is a 404-style error, which callers read as "the server doesn't have it".
+     */
+    suspend fun message(server: OpenCodeServer, sessionID: String, messageID: String): List<OpenCodeTranscriptItem> {
+        val view = requestThreadView(server, sessionID)
+        val key = sessionKey(server, sessionID)
+        val items = withContext(Dispatchers.Default) {
+            val found = mutableListOf<OpenCodeTranscriptItem>()
+            for (turn in view.turns) {
+                if (turn.id == messageID) {
+                    found += transcriptItems(turn, key = key)
+                    continue
+                }
+                for ((index, raw) in turn.items.withIndex()) {
+                    if (itemID(turn, index, raw, key) == messageID) found += transcriptItems(turn, index to raw, key = key)
+                }
+            }
+            found
+        }
+        if (items.isEmpty()) {
+            throw OpenCodeClientError("The Codex++ thread no longer holds that message.", statusCode = 404)
+        }
+        return items
+    }
+
+    suspend fun historyPage(server: OpenCodeServer, sessionID: String, cursor: String?): OpenCodeTranscriptPage {
+        if (cursor == null) return newestHistoryPage(server, sessionID)
+        val decoded = decodeHistoryCursor(cursor) ?: HistoryCursor(cursor, null)
+        return olderHistoryPage(server, sessionID, decoded)
+    }
+
+    /** A cursorless request (no page cursor was captured): start from the newest view's batch. */
+    private suspend fun newestHistoryPage(server: OpenCodeServer, sessionID: String): OpenCodeTranscriptPage {
+        val view = requestThreadView(server, sessionID)
+        val turns = view.turns
+        if (turns.isEmpty()) return OpenCodeTranscriptPage(emptyList(), null)
+        val key = sessionKey(server, sessionID)
+        val feed = HistoryFeed(turns.first().id, null, turns, view.earlierCursor, view.truncatedTurns)
+        synchronized(historyFeedLock) { historyFeeds[key] = feed }
+        return sliceHistoryFeed(key, feed, turns.size)
+    }
+
+    /**
+     * One bounded page of turns older than the cursor's position. Codex++ pages by whole turns
+     * (up to 40 per request), so the adapter keeps the fetched batch and hands the transcript
+     * window roughly [HISTORY_ITEM_BUDGET] rows per call; the window's own cursor chain then
+     * walks the batch without another download.
+     */
+    private suspend fun olderHistoryPage(
+        server: OpenCodeServer,
+        sessionID: String,
+        cursor: HistoryCursor,
+    ): OpenCodeTranscriptPage {
+        val key = sessionKey(server, sessionID)
+        val cached = synchronized(historyFeedLock) { historyFeeds[key] }
+        if (cursor.end != null && cached != null && cached.before == cursor.before && cached.earlier == cursor.earlier) {
+            val end = cursor.end.coerceIn(1, cached.turns.size)
+            if (cached.turns.isNotEmpty()) return sliceHistoryFeed(key, cached, end)
+        }
+        // Earlier turns the newest view already holds need no server round trip.
+        if (cursor.earlier == null) {
+            val view = requestThreadView(server, sessionID)
+            val index = view.turns.indexOfFirst { it.id == cursor.before }
+            if (index > 0) {
+                val feed = HistoryFeed(cursor.before, null, view.turns, view.earlierCursor, view.truncatedTurns)
+                synchronized(historyFeedLock) { historyFeeds[key] = feed }
+                val end = cursor.end?.coerceIn(1, index) ?: index
+                return sliceHistoryFeed(key, feed, end)
+            }
+        }
+        val query = buildList {
+            add("before" to cursor.before)
+            cursor.earlier?.let { add("cursor" to it) }
+        }
+        val data = codexPlusRequest(
+            server,
+            method = "GET",
+            path = "/api/threads/$sessionID/earlier",
+            query = query,
+        ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ history page.")
+        val turns = data.arrayField("turns").mapIndexedNotNull { index, element -> parseTurn(element, index) }
+        if (turns.isEmpty()) return OpenCodeTranscriptPage(emptyList(), null)
+        val feed = HistoryFeed(
+            before = cursor.before,
+            earlier = cursor.earlier,
+            turns = turns,
+            earlierCursor = data.fieldString("earlierCursor")?.takeIf { it.isNotEmpty() },
+            truncatedTurns = data.longField("truncatedTurns")?.toInt() ?: 0,
+        )
+        synchronized(historyFeedLock) { historyFeeds[key] = feed }
+        val end = cursor.end?.coerceIn(1, turns.size) ?: turns.size
+        return sliceHistoryFeed(key, feed, end)
+    }
+
+    private fun sliceHistoryFeed(key: String, feed: HistoryFeed, end: Int): OpenCodeTranscriptPage {
+        val start = olderTurnStart(feed.turns, end, HISTORY_ITEM_BUDGET)
+        val items = feed.turns.subList(start, end).flatMap { transcriptItems(it, key = key) }
+        val next = when {
+            start > 0 -> encodeHistoryCursor(HistoryCursor(feed.before, feed.earlier, start))
+            feed.earlierCursor != null -> {
+                // A desktop `earlierCursor` is sent back with the anchor it was issued for.
+                val anchor = if (feed.earlier != null) feed.before else feed.turns.first().id
+                encodeHistoryCursor(HistoryCursor(anchor, feed.earlierCursor))
+            }
+            feed.truncatedTurns > 0 -> encodeHistoryCursor(HistoryCursor(feed.turns.first().id, null))
+            else -> null
+        }
+        if (next == null) synchronized(historyFeedLock) { historyFeeds.remove(key, feed) }
+        return OpenCodeTranscriptPage(items, next)
+    }
+
+    /** The first index of the trailing turns whose rows stay within [budget] (at least one turn). */
+    private fun olderTurnStart(turns: List<CodexTurn>, endExclusive: Int, budget: Int): Int {
+        var total = 0
+        var start = endExclusive
+        while (start > 0) {
+            val count = turns[start - 1].items.size
+            if (start < endExclusive && total + count > budget) break
+            total += count
+            start -= 1
+        }
+        return start
+    }
+
+    suspend fun isSessionActive(server: OpenCodeServer, sessionID: String): Boolean =
+        requestThreadView(server, sessionID).runtime == "active"
+
+    suspend fun sessionFamily(server: OpenCodeServer, root: OpenCodeSession): OpenCodeSessionFamily {
+        val view = requestThreadView(server, root.id)
+        val updated = root.copy(
+            serverTitle = view.title ?: root.serverTitle,
+            directory = view.cwd.ifEmpty { root.directory },
+            model = view.model ?: root.model,
+            firstPrompt = view.preview ?: root.firstPrompt,
+        )
+        return OpenCodeSessionFamily(
+            sessions = listOf(updated),
+            activeSessionIDs = if (view.runtime == "active") setOf(root.id) else emptySet(),
+        )
+    }
+
+    suspend fun createSession(server: OpenCodeServer, directory: String, id: String?): OpenCodeSession {
+        requireRole(server, "message")
+        val body = JsonObject(
+            mapOf(
+                "cwd" to JsonPrimitive(directory),
+                "name" to JsonPrimitive("New session"),
+                "text" to JsonPrimitive(""),
+            ),
+        )
+        val data = codexPlusRequest(server, "POST", "/api/threads", body = body, timeout = 30.seconds) as? JsonObject
+            ?: throw OpenCodeClientError("The server returned an invalid Codex++ thread response.")
+        val threadID = data.fieldString("threadId")?.takeIf { it.isNotEmpty() }
+            ?: throw OpenCodeClientError("The server did not return a Codex++ thread ID.")
+        return getSession(server, threadID)
+    }
+
+    /**
+     * The model list for a folder, from the options route of the most recent known thread in it.
+     * Codex++ options are per thread and global in practice; a folder with no known thread yields
+     * an empty catalog instead of a guess. Changing them needs the full device role.
+     */
+    suspend fun modelCatalog(server: OpenCodeServer, directory: String?): OpenCodeModelCatalog {
+        if (!server.codexPlusAllows("full")) return OpenCodeModelCatalog(emptyList(), null)
+        val anchor = anchorSessionID(server, directory) ?: return OpenCodeModelCatalog(emptyList(), null)
+        val options = threadOptions(server, anchor) ?: return OpenCodeModelCatalog(emptyList(), null)
+        val models = options.models.mapNotNull { raw ->
+            val id = raw.fieldString("id")?.trimmedWhitespace()?.ifEmpty { null } ?: return@mapNotNull null
+            val ref = parseModelRef(id) ?: return@mapNotNull null
+            modelRawKeys[modelRawKey(server, ref)] = id
+            OpenCodeModel(
+                modelID = ref.id,
+                providerID = ref.providerID,
+                name = raw.fieldString("label")?.trimmedWhitespace()?.ifEmpty { null } ?: id,
+                variants = raw.arrayField("efforts").mapNotNull { effort ->
+                    (effort as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                },
+            )
+        }
+        val defaultRef = options.models
+            .firstOrNull { (it["isDefault"] as? JsonPrimitive)?.booleanOrNull == true }
+            ?.fieldString("id")
+            ?.let(::parseModelRef)
+            ?: options.current?.fieldString("model")?.let(::parseModelRef)
+        val defaultModel = defaultRef?.let { ref ->
+            models.firstOrNull { it.providerID == ref.providerID && it.modelID == ref.id }
+        }
+        return OpenCodeModelCatalog(models, defaultModel)
+    }
+
+    /**
+     * Codex++ has no agent roster; its closest control is the thread's permission mode. The
+     * composer's agent picker offers those presets and switching writes `permissionMode`.
+     */
+    suspend fun primaryAgents(server: OpenCodeServer, directory: String?): List<OpenCodeAutocompleteAgent> {
+        if (!server.codexPlusAllows("full")) {
+            AppLog.network.info { "codex++ agents: role ${server.codexPlusRole ?: "-"} cannot change settings" }
+            return emptyList()
+        }
+        val anchor = anchorSessionID(server, directory)
+        if (anchor == null) {
+            AppLog.network.info { "codex++ agents: no known thread for directory=${directory ?: "-"} known=${knownSessions.size}" }
+            return emptyList()
+        }
+        val options = threadOptions(server, anchor)
+        if (options == null) {
+            AppLog.network.info { "codex++ agents: no options for thread=$anchor" }
+            return emptyList()
+        }
+        return options.permissionModes.mapNotNull { raw ->
+            val id = raw.fieldString("id")?.trimmedWhitespace()?.ifEmpty { null } ?: return@mapNotNull null
+            OpenCodeAutocompleteAgent(
+                id = id,
+                name = raw.fieldString("label")?.trimmedWhitespace()?.ifEmpty { null } ?: id,
+                description = raw.fieldString("detail"),
+                mode = "primary",
+            )
+        }
+    }
+
+    /** Writes a model pick (and its reasoning effort, when the model has one) through settings. */
+    suspend fun switchModel(server: OpenCodeServer, sessionID: String, model: OpenCodeModelRef) {
+        requireRole(server, "full")
+        val raw = modelRawKeys[modelRawKey(server, model)] ?: "${model.providerID}/${model.id}"
+        val body = buildMap {
+            put("model", JsonPrimitive(raw))
+            model.variant?.trimmedWhitespace()?.ifEmpty { null }?.let { put("effort", JsonPrimitive(it)) }
+        }
+        postThreadSettings(server, sessionID, body)
+        val key = sessionKey(server, sessionID)
+        knownSessions[key]?.let { knownSessions[key] = it.copy(model = model) }
+    }
+
+    /** Writes a permission-mode pick through the same settings route. */
+    suspend fun switchAgent(server: OpenCodeServer, sessionID: String, agent: String) {
+        requireRole(server, "full")
+        val mode = agent.trimmedWhitespace()
+        if (mode.isEmpty()) return
+        postThreadSettings(server, sessionID, mapOf("permissionMode" to JsonPrimitive(mode)))
+        val key = sessionKey(server, sessionID)
+        knownSessions[key]?.let { knownSessions[key] = it.copy(agent = mode) }
+    }
+
+    private data class ThreadOptions(
+        val models: List<JsonObject>,
+        val permissionModes: List<JsonObject>,
+        val current: JsonObject?,
+    )
+
+    private suspend fun threadOptions(server: OpenCodeServer, sessionID: String): ThreadOptions? {
+        val data = codexPlusRequest(server, "GET", "/api/threads/$sessionID/options") as? JsonObject ?: return null
+        return ThreadOptions(
+            models = data.arrayField("models").mapNotNull { it as? JsonObject },
+            permissionModes = data.arrayField("permissionModes").mapNotNull { it as? JsonObject },
+            current = data["current"] as? JsonObject,
+        )
+    }
+
+    private suspend fun postThreadSettings(
+        server: OpenCodeServer,
+        sessionID: String,
+        body: Map<String, JsonElement>,
+    ) {
+        codexPlusRequest(
+            server,
+            method = "POST",
+            path = "/api/threads/$sessionID/settings",
+            body = JsonObject(body),
+            timeout = 30.seconds,
+        )
+    }
+
+    private fun modelRawKey(server: OpenCodeServer, model: OpenCodeModelRef): String =
+        "${server.persistenceID}|${model.providerID}/${model.id}"
+
+    /**
+     * The most recently updated thread for this folder (any thread when it is null). Nothing may
+     * have been read yet this run — a picker opened on a cold start mounts before the first thread
+     * read lands — so an empty index is filled from the thread list before giving up.
+     */
+    private suspend fun anchorSessionID(server: OpenCodeServer, directory: String?): String? {
+        knownAnchorSessionID(server, directory)?.let { return it }
+        val rows = requestThreadPage(server).rows
+        return rows.filter { directory == null || it.session.directory == directory }
+            .maxByOrNull { it.session.updatedAt }
+            ?.session
+            ?.id
+    }
+
+    /** The most recently updated known thread for this folder (any known thread when it is null). */
+    private fun knownAnchorSessionID(server: OpenCodeServer, directory: String?): String? {
+        val prefix = "${server.persistenceID}|"
+        return knownSessions.entries
+            .asSequence()
+            .filter { it.key.startsWith(prefix) }
+            .map { it.value }
+            .filter { directory == null || it.directory == directory }
+            .maxByOrNull { it.updatedAt }
+            ?.id
+    }
+
+    suspend fun sendPrompt(
+        server: OpenCodeServer,
+        sessionID: String,
+        text: String,
+        attachments: List<OpenCodeOutgoingAttachment>,
+        files: List<OpenCodeFileReference>,
+        messageID: String,
+        delivery: OpenCodeDelivery,
+    ) {
+        requireRole(server, "message")
+        if (attachments.isNotEmpty() || files.isNotEmpty()) {
+            throw codexPlusUnsupported("Attachments and file references are not supported by the Codex++ desktop app yet.")
+        }
+        if (delivery == OpenCodeDelivery.Queue) {
+            // Non-Full pairings may only add to the desktop queue (POST /api/threads/{id}/queue).
+            enqueueText(server, sessionID, text)
+        } else {
+            val recorded = sendTextConfirmed(server, sessionID, text)
+            rememberPromptAlias(sessionKey(server, sessionID), recorded, messageID)
+        }
+    }
+
+    suspend fun sendDeliveredPrompt(
+        server: OpenCodeServer,
+        sessionID: String,
+        text: String,
+        delivery: OpenCodeDelivery?,
+    ): String {
+        requireRole(server, "message")
+        if (delivery == OpenCodeDelivery.Queue) return enqueueText(server, sessionID, text)
+        return sendTextConfirmed(server, sessionID, text)
+    }
+
+    /**
+     * Only the two approval requests whose answer fits the existing permission card are exposed.
+     * Codex++ request ids are thread-local, so the public id namespaces them by thread. Questions,
+     * permission grants and MCP elicitation need richer reply shapes and stay hidden for now.
+     */
+    suspend fun pendingRequests(
+        server: OpenCodeServer,
+        sessionIDs: List<String>,
+    ): OpenCodePendingRequests {
+        if (server.codexPlusRole != "full") return OpenCodePendingRequests(emptyList())
+        val permissions = mutableListOf<OpenCodePermissionRequest>()
+        for (sessionID in sessionIDs.distinct()) {
+            for (raw in requestThreadView(server, sessionID).requests) {
+                approvalRequest(sessionID, raw)?.let(permissions::add)
+            }
+        }
+        return OpenCodePendingRequests(permissions)
+    }
+
+    /**
+     * Threads among [roots] that need an answer: a thread in a hot [directories] whose live view
+     * carries an approval the phone's card can answer. Codex++ has no directory-scoped pending
+     * list, so the bounded hot thread views are read instead of one request per directory —
+     * threads only become hot (busy, flagged or open) while an approval can be pending on them.
+     */
+    suspend fun attention(
+        server: OpenCodeServer,
+        roots: List<OpenCodeSession>,
+        directories: List<String>,
+    ): Set<String> {
+        if (server.codexPlusRole != "full") return emptySet()
+        val hot = directories.toSet()
+        val candidates = roots
+            .filter { it.directory.isNotEmpty() && it.directory in hot }
+            .sortedByDescending { it.updatedAt }
+            .take(ATTENTION_THREAD_LIMIT)
+        if (candidates.isEmpty()) return emptySet()
+        val flagged = coroutineScope {
+            candidates.map { session ->
+                async {
+                    val requests = requestThreadView(server, session.id).requests
+                    session.id.takeIf { requests.any { raw -> approvalRequest(session.id, raw) != null } }
+                }
+            }.awaitAll()
+        }
+        return flagged.filterNotNull().toCollection(LinkedHashSet())
+    }
+
+    suspend fun replyPermission(
+        server: OpenCodeServer,
+        sessionID: String,
+        requestID: String,
+        reply: OpenCodePermissionReply,
+        message: String?,
+    ) {
+        requireRole(server, "full")
+        val reference = approvalReference(sessionID, requestID)
+            ?: throw OpenCodeClientError("This approval does not belong to this Codex++ thread.", statusCode = 404)
+        if (reply == OpenCodePermissionReply.Always) {
+            throw codexPlusUnsupported("Codex++ command and file approvals do not expose an always-allow choice.")
+        }
+        if (reply == OpenCodePermissionReply.Reject && !message.isNullOrBlank()) {
+            throw codexPlusUnsupported("Codex++ approval rejection does not accept a message.")
+        }
+        // Re-read the live request instead of trusting the card. The fingerprint binds the reply
+        // to the command/reason that was displayed when the ID was projected, not only to its ID.
+        val pending = requestThreadView(server, sessionID).requests.firstOrNull { raw ->
+            primitiveText(raw["id"]) == reference.rawID
+        } ?: throw OpenCodeClientError("This Codex++ approval was already handled or is no longer pending.", statusCode = 404)
+        if (approvalMethod(pending) == null) {
+            throw codexPlusUnsupported("This Codex++ request type is not supported on Android.")
+        }
+        if (approvalFingerprint(pending) != reference.fingerprint) {
+            throw OpenCodeClientError(
+                "This Codex++ approval changed after it was shown. Refresh the request before responding.",
+                statusCode = 409,
+            )
+        }
+        val decision = when (reply) {
+            OpenCodePermissionReply.Once -> "accept"
+            OpenCodePermissionReply.Reject -> "decline"
+            OpenCodePermissionReply.Always -> error("handled above")
+        }
+        codexPlusRequest(
+            server = server,
+            method = "POST",
+            path = "/api/threads/$sessionID/requests/${URLEncoder.encode(reference.rawID, StandardCharsets.UTF_8.name()).replace("+", "%20")}",
+            body = JsonObject(mapOf("decision" to JsonPrimitive(decision))),
+            timeout = 30.seconds,
+        )
+    }
+
+    private fun approvalRequest(sessionID: String, raw: JsonObject): OpenCodePermissionRequest? {
+        val rawID = primitiveText(raw["id"]) ?: return null
+        val params = raw["params"] as? JsonObject ?: JsonObject(emptyMap())
+        return when (approvalMethod(raw)) {
+            COMMAND_APPROVAL -> {
+                val command = when (val value = params["command"]) {
+                    is JsonPrimitive -> primitiveText(value)
+                    is JsonArray -> value.mapNotNull(::primitiveText).joinToString(" ").takeIf { it.isNotBlank() }
+                    else -> null
+                }
+                OpenCodePermissionRequest(
+                    id = approvalPublicID(sessionID, rawID, raw),
+                    sessionID = sessionID,
+                    action = "shell",
+                    resources = listOfNotNull(command),
+                )
+            }
+            FILE_CHANGE_APPROVAL -> OpenCodePermissionRequest(
+                id = approvalPublicID(sessionID, rawID, raw),
+                sessionID = sessionID,
+                action = "edit",
+                resources = listOfNotNull(params.fieldString("reason")?.trimmedWhitespace()?.ifEmpty { null }),
+            )
+            else -> null
+        }
+    }
+
+    private fun approvalMethod(raw: JsonObject): String? = raw.fieldString("method")?.takeIf {
+        it == COMMAND_APPROVAL || it == FILE_CHANGE_APPROVAL
+    }
+
+    private fun approvalPrefix(sessionID: String): String = "codexpp:$sessionID:"
+
+    private data class ApprovalReference(val rawID: String, val fingerprint: String)
+
+    /**
+     * Public card IDs carry an immutable fingerprint of the displayed request. Older IDs without
+     * one are rejected: the reply flow must not fall back to trusting a bare, possibly reused ID.
+     */
+    private fun approvalPublicID(sessionID: String, rawID: String, raw: JsonObject): String {
+        val encoded = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(rawID.toByteArray(StandardCharsets.UTF_8))
+        return "${approvalPrefix(sessionID)}$encoded.${approvalFingerprint(raw)}"
+    }
+
+    private fun approvalReference(sessionID: String, publicID: String): ApprovalReference? {
+        val prefix = approvalPrefix(sessionID)
+        val encoded = publicID.removePrefix(prefix)
+        if (encoded == publicID) return null
+        val separator = encoded.lastIndexOf('.')
+        if (separator <= 0 || separator == encoded.lastIndex) return null
+        val fingerprint = encoded.substring(separator + 1)
+        if (fingerprint.length != 64 || fingerprint.any { it !in '0'..'9' && it !in 'a'..'f' }) return null
+        val rawID = try {
+            Base64.getUrlDecoder().decode(encoded.substring(0, separator)).decodeToString()
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        if (rawID.isEmpty()) return null
+        return ApprovalReference(rawID, fingerprint)
+    }
+
+    private fun approvalFingerprint(raw: JsonObject): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(canonicalJson(raw).toByteArray(StandardCharsets.UTF_8))
+            .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+
+    private fun canonicalJson(element: JsonElement): String = when (element) {
+        is JsonObject -> element.entries.sortedBy { it.key }.joinToString(prefix = "{", postfix = "}", separator = ",") {
+            canonicalJson(JsonPrimitive(it.key)) + ":" + canonicalJson(it.value)
+        }
+        is JsonArray -> element.joinToString(prefix = "[", postfix = "]", separator = ",") { canonicalJson(it) }
+        else -> element.toString()
+    }
+
+    private fun primitiveText(value: JsonElement?): String? {
+        val primitive = value as? JsonPrimitive ?: return null
+        if (primitive is JsonNull) return null
+        return primitive.content.takeIf { it.isNotEmpty() }
+    }
+
+    private suspend fun enqueueText(server: OpenCodeServer, sessionID: String, text: String): String {
+        // Record what was already waiting before the add. Text alone cannot identify the new row:
+        // an identical prompt may already be queued, and this add may start before we read it.
+        val before = codexPlusRequest(
+            server = server,
+            method = "GET",
+            path = "/api/threads/$sessionID/queue",
+            timeout = 30.seconds,
+        ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ queue response.")
+        val previousIDs = before.arrayField("items").mapNotNull { element ->
+            (element as? JsonObject)?.fieldString("id")?.takeIf { it.isNotEmpty() }
+        }.toSet()
+        val data: JsonObject? = try {
+            codexPlusRequest(
+                server = server,
+                method = "POST",
+                path = "/api/threads/$sessionID/queue",
+                body = JsonObject(mapOf("action" to JsonPrimitive("add"), "text" to JsonPrimitive(text))),
+                timeout = 30.seconds,
+            ) as? JsonObject
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: OpenCodeClientError) {
+            // The add may have been applied even though its answer never arrived. One read
+            // settles it; otherwise fail closed so no automatic retry can queue it twice.
+            if (!error.mayHaveReachedServer) throw error
+            findNewQueuedID(readQueueItems(server, sessionID).orEmpty(), text, previousIDs)?.let { return it }
+            throw queuedPromptUnconfirmed()
+        }
+        findNewQueuedID(data?.arrayField("items").orEmpty(), text, previousIDs)?.let { return it }
+
+        // A queue add can start immediately, so an empty post-mutation list is not enough to
+        // conclude failure. Re-read once before reporting that acceptance was unconfirmed.
+        findNewQueuedID(readQueueItems(server, sessionID).orEmpty(), text, previousIDs)?.let { return it }
+        throw queuedPromptUnconfirmed()
+    }
+
+    /** The queue rows, or null when that read failed: confirmation then stays unconfirmed. */
+    private suspend fun readQueueItems(server: OpenCodeServer, sessionID: String): List<JsonElement>? =
+        try {
+            (codexPlusRequest(
+                server = server,
+                method = "GET",
+                path = "/api/threads/$sessionID/queue",
+                timeout = 30.seconds,
+            ) as? JsonObject)?.arrayField("items")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OpenCodeClientError) {
+            null
+        }
+
+    private fun queuedPromptUnconfirmed(): OpenCodeClientError =
+        OpenCodeClientError(
+            "Codex++ did not confirm the queued prompt, so it was not submitted again. Check the desktop queue before retrying.",
+            statusCode = 409,
+        )
+
+    /**
+     * Posts one delivered prompt after recording the user items already in the thread. Codex++
+     * takes text alone, so an ambiguous POST cannot be replayed by ID: a matching new user item
+     * confirms the send, and any other unresolved outcome fails closed (409) so no retry can
+     * submit the same prompt twice. Reports the id of the user item the desktop recorded.
+     */
+    private suspend fun sendTextConfirmed(server: OpenCodeServer, sessionID: String, text: String): String {
+        // A failed snapshot happens before any POST: the prompt was never sent.
+        val key = sessionKey(server, sessionID)
+        val previousIDs = userMessageIDs(requestThreadView(server, sessionID), key)
+        val failure: OpenCodeClientError? = try {
+            sendText(server, sessionID, text)
+            null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: OpenCodeClientError) {
+            // A failure that cannot have reached the desktop is reported as it is: retrying it
+            // is safe. Only an ambiguous outcome needs the read-back below.
+            if (!error.mayHaveReachedServer) throw error
+            error
+        }
+        val view = try {
+            requestThreadView(server, sessionID)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OpenCodeClientError) {
+            throw promptSendUnconfirmed()
+        }
+        findNewUserMessageID(view, text, previousIDs, key)?.let { return it }
+        if (failure != null) throw promptSendUnconfirmed()
+        throw OpenCodeClientError("The Codex++ thread did not record the prompt.", statusCode = 404)
+    }
+
+    private fun userMessageIDs(view: ThreadView, key: String): Set<String> {
+        val ids = mutableSetOf<String>()
+        for (turn in view.turns) {
+            for ((index, raw) in turn.items.withIndex()) {
+                if (raw.fieldString("type") in USER_MESSAGE_TYPES) ids += itemID(turn, index, raw, key)
+            }
+        }
+        return ids
+    }
+
+    /** The newest user item with this text that was not already in the thread before the send. */
+    private fun findNewUserMessageID(view: ThreadView, text: String, previousIDs: Set<String>, key: String): String? {
+        for (turn in view.turns.asReversed()) {
+            for ((index, raw) in turn.items.withIndex().reversed()) {
+                if (raw.fieldString("type") !in USER_MESSAGE_TYPES || raw.fieldString("text") != text) continue
+                val id = itemID(turn, index, raw, key)
+                if (id !in previousIDs) return id
+            }
+        }
+        return null
+    }
+
+    /** Fail closed: the desktop may hold the prompt, and a replay could add a second copy. */
+    private fun promptSendUnconfirmed(): OpenCodeClientError =
+        OpenCodeClientError(
+            "Codex++ did not confirm that the prompt arrived, so it was not sent again. Check the desktop thread before retrying.",
+            statusCode = 409,
+        )
+
+    private val USER_MESSAGE_TYPES = setOf("userMessage", "steeringUserMessage")
+
+    private fun findNewQueuedID(items: List<JsonElement>, text: String, previousIDs: Set<String>): String? {
+        for (element in items.asReversed()) {
+            val item = element as? JsonObject ?: continue
+            if (item.fieldString("text") == text) {
+                val id = item.fieldString("id")?.takeIf { it.isNotEmpty() }
+                if (id != null && id !in previousIDs) return id
+            }
+        }
+        return null
+    }
+
+    suspend fun interrupt(server: OpenCodeServer, sessionID: String): Boolean {
+        requireRole(server, "message")
+        codexPlusRequest(server, "POST", "/api/threads/$sessionID/interrupt", timeout = 20.seconds)
+        return true
+    }
+
+    /**
+     * Waits for the thread's run to settle: polls until the thread is no longer active. A freshly
+     * posted message can still read idle for a moment, so an idle answer only counts after the
+     * run was seen active, or after several consecutive idle polls.
+     *
+     * Concurrent waiters for one thread share a single poller: the send flow, composer commands
+     * and the background activity wait all ask the same question about the same run.
+     */
+    suspend fun waitForIdle(server: OpenCodeServer, sessionID: String) {
+        idleWaitLocks.computeIfAbsent(sessionKey(server, sessionID)) { Mutex() }.withLock {
+            waitForIdlePolling(server, sessionID)
+        }
+    }
+
+    private suspend fun waitForIdlePolling(server: OpenCodeServer, sessionID: String) {
+        val pollInterval = 500.milliseconds
+        val maxPolls = (20.minutes.inWholeMilliseconds / pollInterval.inWholeMilliseconds).toInt()
+        var sawActive = false
+        var idlePolls = 0
+        var polls = 0
+        var transientFailures = 0
+        while (currentCoroutineContext().isActive && polls < maxPolls) {
+            val active = try {
+                threadReadsActive(server, sessionID)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: OpenCodeClientError) {
+                // A poll cut off after the request went out (a mid-response TLS failure, say)
+                // asks again; an answer that never reached the server ends the wait as before.
+                transientFailures += 1
+                if (!error.mayHaveReachedServer || transientFailures >= 3) throw error
+                delay(pollInterval)
+                continue
+            }
+            transientFailures = 0
+            if (active) {
+                sawActive = true
+                idlePolls = 0
+            } else {
+                idlePolls += 1
+                if (sawActive || idlePolls >= 3) return
+            }
+            polls += 1
+            delay(pollInterval)
+        }
+    }
+
+    /**
+     * Whether the thread reads active, from the thread list's `status` — the same field the
+     * live events use for ExecutionStarted/Ended. The list is a few kilobytes where the thread
+     * view carries the whole thread. A thread missing from the list page falls back to the view.
+     */
+    private suspend fun threadReadsActive(server: OpenCodeServer, sessionID: String): Boolean {
+        val page = requestThreadPage(server)
+        val row = page.rows.firstOrNull { it.session.id == sessionID }
+        return row?.active ?: (requestThreadView(server, sessionID).runtime == "active")
+    }
+
+    suspend fun defaultDirectory(server: OpenCodeServer): String? =
+        homeSnapshot(server).defaultDirectory
+
+    fun events(server: OpenCodeServer): Flow<OpenCodeServerEvent> = flow {
+        var cursor: String? = null
+        var previous: Map<String, ThreadRow>? = null
+        while (currentCoroutineContext().isActive) {
+            val known = previous
+            if (known == null) {
+                val initialChanges = codexPlusRequest(server, "GET", "/api/changes") as? JsonObject
+                    ?: throw OpenCodeClientError("The server returned an invalid Codex++ change response.")
+                val nextCursor = initialChanges.fieldString("cursor") ?: cursor
+                previous = requestThreadPage(server).rows.associateBy { it.session.id }
+                // Commit only after the matching thread snapshot was read successfully.
+                cursor = nextCursor
+                emit(OpenCodeServerEvent.Connected)
+                continue
+            }
+            val query = buildList {
+                cursor?.let { add("since" to it) }
+                add("idle" to "1")
+            }
+            val data = codexPlusRequest(
+                server = server,
+                method = "GET",
+                path = "/api/changes",
+                query = query,
+                timeout = 50.seconds,
+                longPoll = true,
+            ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ change response.")
+            val nextCursor = data.fieldString("cursor") ?: cursor
+            if (data.boolField("changed") != true) {
+                cursor = nextCursor
+                continue
+            }
+            val nextPage = requestThreadPage(server)
+            val next = nextPage.rows.associateBy { it.session.id }
+            // Changed polls also refresh pending approvals through the existing attention path.
+            // The change cursor is committed only after this reconciliation has succeeded.
+            emit(OpenCodeServerEvent.AttentionChanged(null))
+            for ((id, row) in next) {
+                val old = known[id]
+                if (old == null) {
+                    emit(OpenCodeServerEvent.SessionCreated(id, null))
+                } else {
+                    if (old.session.serverTitle != row.session.serverTitle) {
+                        emit(OpenCodeServerEvent.SessionRenamed(id, row.session.title))
+                    }
+                    if (old.session.directory != row.session.directory) {
+                        emit(OpenCodeServerEvent.SessionMoved(id, row.session.directory))
+                    }
+                    if (old.session.isArchived != row.session.isArchived) {
+                        emit(OpenCodeServerEvent.SessionArchiveChanged(id, row.session.isArchived))
+                    }
+                    if (old.active != row.active) {
+                        emit(
+                            if (row.active) OpenCodeServerEvent.ExecutionStarted(id)
+                            else OpenCodeServerEvent.ExecutionEnded(id),
+                        )
+                    }
+                }
+                if (row.active || old == null || old.session.updatedAt != row.session.updatedAt) {
+                    emit(OpenCodeServerEvent.MessageInvalidated(id))
+                }
+            }
+            for (id in known.keys - next.keys) emit(OpenCodeServerEvent.SessionDeleted(id))
+            previous = next
+            cursor = nextCursor
+        }
+    }
+
+    private suspend fun sendText(server: OpenCodeServer, sessionID: String, text: String) {
+        codexPlusRequest(
+            server = server,
+            method = "POST",
+            path = "/api/threads/$sessionID/messages",
+            body = JsonObject(mapOf("text" to JsonPrimitive(text))),
+            timeout = 30.seconds,
+        )
+    }
+
+    private fun requireRole(server: OpenCodeServer, role: String) {
+        if (server.codexPlusAllows(role)) return
+        val message = when (role) {
+            "message" -> "This Codex++ pairing only allows viewing conversations."
+            else -> "This Codex++ pairing cannot change these conversation settings."
+        }
+        throw OpenCodeClientError(message = message, statusCode = 403)
+    }
+
+    private suspend fun requestThreadPage(
+        server: OpenCodeServer,
+        query: String? = null,
+        cursor: String? = null,
+    ): ThreadPage {
+        val parameters = buildList {
+            add("archived" to "false")
+            query?.takeIf { it.isNotEmpty() }?.let { add("query" to it) }
+            cursor?.takeIf { it.isNotEmpty() }?.let { add("cursor" to it) }
+        }
+        val data = codexPlusRequest(server, "GET", "/api/threads", query = parameters) as? JsonObject
+            ?: throw OpenCodeClientError("The server returned an invalid Codex++ thread list.")
+        val rows = data.arrayField("threads").mapNotNull { element ->
+            val raw = element as? JsonObject ?: return@mapNotNull null
+            val session = threadSession(server, raw) ?: return@mapNotNull null
+            ThreadRow(raw, session, raw.fieldString("status") == "active")
+        }
+        return ThreadPage(rows, data.fieldString("nextCursor")?.takeIf { it.isNotEmpty() })
+    }
+
+    /**
+     * Reads the thread view once per thread while a read is in flight; a caller that gives up
+     * only stops waiting. Nothing is cached: once the read completes, the next caller reads again.
+     */
+    @Suppress("LateinitUsage")
+    private suspend fun requestThreadView(server: OpenCodeServer, sessionID: String): ThreadView {
+        val key = sessionKey(server, sessionID)
+        while (true) {
+            threadViewReads[key]?.let { return it.await() }
+            val dependencies = DependencyValues.current
+            lateinit var started: Deferred<ThreadView>
+            started = sharedReads.async(
+                dependencies.asContextElement(),
+                start = CoroutineStart.LAZY,
+            ) {
+                try {
+                    readThreadView(server, sessionID)
+                } finally {
+                    threadViewReads.remove(key, started)
+                }
+            }
+            val raced = threadViewReads.putIfAbsent(key, started)
+            if (raced == null) {
+                started.start()
+                return started.await()
+            }
+            started.cancel()
+        }
+    }
+
+    private suspend fun readThreadView(server: OpenCodeServer, sessionID: String): ThreadView {
+        val key = sessionKey(server, sessionID)
+        val baseline = synchronized(threadSyncLock) { threadSyncBaselines[key] }
+        val stream = readCodexPlusThreadFrame(server, sessionID, baseline)
+        val streamed = stream.accepted
+        if (streamed != null) {
+            synchronized(threadSyncLock) { threadSyncBaselines[key] = streamed.baseline }
+            return projectThreadView(streamed.data, sessionID, "stream", key)
+        }
+        // The stream could not deliver a validated frame: read the full view.
+        if (stream.unusable) synchronized(threadSyncLock) { threadSyncBaselines.remove(key) }
+        val data = codexPlusRequest(
+            server,
+            "GET",
+            "/api/threads/$sessionID",
+            query = listOf("viewer" to "1", "sync" to "1"),
+        ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ thread view.")
+        val seeded = CodexPlusThreadSync.baselineFromView(data, sessionID)
+        AppLog.network.info {
+            "codex++ thread view: sync baseline ${if (seeded != null) "seeded" else "absent"}"
+        }
+        synchronized(threadSyncLock) {
+            when {
+                seeded != null -> threadSyncBaselines[key] = seeded
+                stream.unusable -> threadSyncBaselines.remove(key)
+                // Transient stream failure: keep the old baseline; the server re-validates `have`
+                // and answers a mismatch with a full view instead of merging.
+            }
+        }
+        return projectThreadView(data, sessionID, "get", key)
+    }
+
+    /**
+     * Turns a validated view body into the [ThreadView] the adapter works with. Session effects run
+     * on the main dispatcher and a thread view can be many megabytes of JSON, so the projection
+     * (and the debug digest) happens off it.
+     */
+    private suspend fun projectThreadView(data: JsonObject, sessionID: String, source: String, key: String): ThreadView =
+        withContext(Dispatchers.Default) {
+            val view = parseThreadView(data, sessionID)
+            logThreadViewDigest(view, source, key)
+            view
+        }
+
+    /**
+     * Debug-only diagnostic for recovery tests: a truncated SHA-256 over the projected transcript
+     * ids and text, plus counts. Never logs transcript text; release builds skip it entirely.
+     */
+    private fun logThreadViewDigest(view: ThreadView, source: String, key: String) {
+        AppLog.network.debug {
+            val items = view.turns.flatMap { transcriptItems(it, key = key) }
+            val digest = MessageDigest.getInstance("SHA-256")
+            var chars = 0
+            for (item in items) {
+                val kindAndText = when (item) {
+                    is OpenCodeTranscriptItem.UserText -> "user:${item.text}"
+                    is OpenCodeTranscriptItem.AssistantMarkdown -> "agent:${item.text}"
+                    is OpenCodeTranscriptItem.Reasoning -> "reasoning:${item.text}"
+                    is OpenCodeTranscriptItem.Info -> "info:${item.text}"
+                    else -> "item:$item"
+                }
+                chars += kindAndText.length
+                digest.update(item.id.toByteArray(StandardCharsets.UTF_8))
+                digest.update(0)
+                digest.update(kindAndText.toByteArray(StandardCharsets.UTF_8))
+                digest.update(0)
+            }
+            val hash = digest.digest().take(8).joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+            "codex++ thread view: source=$source runtime=${view.runtime ?: "-"} turns=${view.turns.size} items=${items.size} chars=$chars digest=$hash"
+        }
+    }
+
+    private fun parseThreadView(data: JsonObject, sessionID: String): ThreadView {
+        // Live desktop views carry turnHistory.history; older or disk views only have turns.
+        val turnHistory = data["turnHistory"] as? JsonObject
+        val rawTurns = turnHistory?.arrayField("history") ?: data.arrayField("turns")
+        val turns = rawTurns.mapIndexedNotNull { index, element -> parseTurn(element, index) }
+        val controls = data["controls"] as? JsonObject
+        return ThreadView(
+            threadId = data.fieldString("threadId") ?: sessionID,
+            title = data.fieldString("title")?.trimmedWhitespace()?.ifEmpty { null },
+            preview = null,
+            cwd = data.fieldString("cwd").orEmpty(),
+            model = parseModelRef(data.fieldString("model")),
+            effort = controls?.fieldString("effort")?.trimmedWhitespace()?.ifEmpty { null },
+            permissionMode = controls?.fieldString("permissionMode")?.trimmedWhitespace()?.ifEmpty { null },
+            runtime = runtimeOf(data),
+            truncatedTurns = data.longField("truncatedTurns")?.toInt() ?: 0,
+            earlierCursor = data.fieldString("earlierCursor")?.takeIf { it.isNotEmpty() },
+            turns = turns,
+            requests = data.arrayField("requests").mapNotNull { it as? JsonObject },
+        )
+    }
+
+    private fun threadSession(server: OpenCodeServer, raw: JsonObject): OpenCodeSession? {
+        val id = raw.fieldString("id") ?: return null
+        val title = raw.fieldString("title")?.trimmedWhitespace()?.ifEmpty { null }
+        val preview = raw.fieldString("preview")?.trimmedWhitespace()?.ifEmpty { null }
+        val cwd = raw.fieldString("cwd").orEmpty()
+        val archived = raw.boolField("archived") == true
+        val updated = instant(raw["updatedAt"])
+        val key = sessionKey(server, id)
+        val known = knownSessions[key]
+        // A thread list row carries no permission mode and no reasoning effort. Keep what a
+        // thread view last reported for the same model, so a list refresh (Home's reconnect
+        // snapshot) does not drop the composer's agent back to the first preset.
+        val rowModel = parseModelRef(raw.fieldString("model"))
+        val knownModel = known?.model
+        val model = when {
+            rowModel == null -> knownModel
+            knownModel != null && knownModel.sameModel(rowModel) -> rowModel.copy(variant = knownModel.variant)
+            else -> rowModel
+        }
+        val session = OpenCodeSession(
+            id = id,
+            serverTitle = title ?: SessionTitle.placeholder,
+            projectID = projectId(cwd),
+            directory = cwd,
+            updatedAt = updated,
+            model = model,
+            agent = known?.agent,
+            firstPrompt = SessionTitle.preview(preview ?: ""),
+            archivedMilliseconds = if (archived) updated.toEpochMilli() else null,
+        )
+        knownSessions[key] = session
+        return session
+    }
+
+    private fun parseTurn(element: JsonElement, index: Int): CodexTurn? {
+        val raw = element as? JsonObject ?: return null
+        val id = raw.fieldString("turnId") ?: raw.fieldString("id") ?: "turn-$index"
+        return CodexTurn(
+            id = id,
+            items = raw.arrayField("items").mapNotNull { it as? JsonObject },
+            error = turnErrorMessage(raw["error"]),
+        )
+    }
+
+    private fun itemID(turn: CodexTurn, index: Int, raw: JsonObject, key: String? = null): String {
+        val rawID = raw.fieldString("id")?.takeIf { it.isNotEmpty() } ?: "${turn.id}:item:$index"
+        return aliasedID(key, rawID)
+    }
+
+    private fun transcriptItems(turn: CodexTurn, only: Pair<Int, JsonObject>? = null, key: String? = null): List<OpenCodeTranscriptItem> {
+        val items = mutableListOf<OpenCodeTranscriptItem>()
+        val entries = if (only != null) listOf(only) else turn.items.withIndex().map { it.index to it.value }
+        for ((index, raw) in entries) {
+            val id = itemID(turn, index, raw, key)
+            when (raw.fieldString("type")) {
+                "userMessage", "steeringUserMessage" -> {
+                    items += OpenCodeTranscriptItem.UserText(id, userText(raw))
+                    val attachments = raw.arrayField("attachments")
+                    val images = attachments.mapIndexedNotNull { imageIndex, element ->
+                        val attachment = element as? JsonObject ?: return@mapIndexedNotNull null
+                        if (attachment.fieldString("kind") != "image" && attachment.fieldString("type") != "image" && attachment.fieldString("type") != "localImage") {
+                            return@mapIndexedNotNull null
+                        }
+                        OpenCodeImageAttachment(
+                            id = "$id:image:$imageIndex",
+                            name = attachment.fieldString("name") ?: attachment.fieldString("path")?.substringAfterLast('/'),
+                            mime = attachment.fieldString("mime") ?: "image/*",
+                            isUnavailable = true,
+                        )
+                    }
+                    val files = attachments.mapIndexedNotNull { fileIndex, element ->
+                        val attachment = element as? JsonObject ?: return@mapIndexedNotNull null
+                        if (attachment.fieldString("kind") == "image" || attachment.fieldString("type") == "image") {
+                            return@mapIndexedNotNull null
+                        }
+                        val path = attachment.fieldString("path")
+                        val name = attachment.fieldString("name") ?: path?.substringAfterLast('/') ?: "Attachment"
+                        OpenCodeTranscriptFile(
+                            id = "$id:file:$fileIndex",
+                            name = name,
+                            mime = attachment.fieldString("mime") ?: "application/octet-stream",
+                            path = path,
+                            // Codex++ serves no stock file reads to phones; show the card, never fetch.
+                            isUnavailable = true,
+                        )
+                    }
+                    if (images.isNotEmpty()) items += OpenCodeTranscriptItem.UserImages("$id:images", images)
+                    if (files.isNotEmpty()) items += OpenCodeTranscriptItem.UserFiles("$id:files", files)
+                }
+                "agentMessage" -> {
+                    val text = userText(raw)
+                    if (text.isNotEmpty()) {
+                        items += OpenCodeTranscriptItem.AssistantMarkdown(
+                            id = id,
+                            text = text,
+                            inProgress = raw.fieldString("status") in setOf("inProgress", "streaming"),
+                        )
+                    }
+                }
+                "reasoning" -> {
+                    val text = userText(raw).trim()
+                    if (text.isNotEmpty()) {
+                        items += OpenCodeTranscriptItem.Reasoning(
+                            id = id,
+                            text = text,
+                            inProgress = raw.fieldString("status") in setOf("inProgress", "streaming"),
+                        )
+                    }
+                }
+                "commandExecution" -> items += OpenCodeTranscriptItem.Tool(id, commandTool(id, raw))
+                "fileChange" -> items += OpenCodeTranscriptItem.Tool(id, fileChangeTool(id, raw))
+                else -> Unit
+            }
+        }
+        if (only == null) turn.error?.takeIf { it.isNotBlank() }?.let { message ->
+            items += OpenCodeTranscriptItem.RunError(
+                id = "${turn.id}:error",
+                error = OpenCodeRunError(type = "codexplus", message = message),
+            )
+        }
+        return items
+    }
+
+    private fun userText(raw: JsonObject): String {
+        raw.fieldString("text")?.let { return it }
+        raw.fieldString("summary")?.let { return it }
+        val source = raw["content"] ?: raw["input"] ?: return ""
+        return when (source) {
+            is JsonArray -> source.mapNotNull { part ->
+                (part as? JsonObject)?.fieldString("text")
+                    ?: (part as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            }.joinToString("\n")
+            is JsonPrimitive -> source.takeIf { it.isString }?.contentOrNull.orEmpty()
+            else -> ""
+        }
+    }
+
+    private fun commandTool(id: String, raw: JsonObject): OpenCodeToolCall {
+        val command = raw.fieldString("command").orEmpty()
+        val exit = raw.longField("exitCode")?.toInt()
+        val status = when {
+            raw.fieldString("status") in setOf("inProgress", "running", "streaming") -> OpenCodeToolCall.Status.Running
+            raw.fieldString("status") in setOf("failed", "declined", "error") || (exit != null && exit != 0) -> OpenCodeToolCall.Status.Error
+            else -> OpenCodeToolCall.Status.Completed
+        }
+        val output = raw.fieldString("aggregatedOutput")?.let { text ->
+            if (text.isEmpty()) emptyList() else text.split('\n')
+        }.orEmpty()
+        return OpenCodeToolCall(
+            callID = raw.fieldString("id") ?: "$id:call",
+            name = "shell",
+            status = status,
+            input = OpenCodeJSONValue.Object(mapOf("command" to OpenCodeJSONValue.Str(command))),
+            output = output,
+            error = raw.fieldString("error") ?: exit?.takeIf { it != 0 }?.let { "Command exited with code $it." },
+            metadata = emptyMap(),
+        )
+    }
+
+    private fun fileChangeTool(id: String, raw: JsonObject): OpenCodeToolCall {
+        val changes = raw.arrayField("changes").ifEmpty { raw.arrayField("files") }
+        val files = changes.mapNotNull { element ->
+            val change = element as? JsonObject ?: return@mapNotNull null
+            val path = change.fieldString("path") ?: change.fieldString("file") ?: return@mapNotNull null
+            val patch = change.fieldString("patch") ?: change.fieldString("diff")
+            path to patch
+        }
+        val metadataFiles = OpenCodeJSONValue.Array(
+            files.map { (path, patch) ->
+                OpenCodeJSONValue.Object(buildMap {
+                    put("file", OpenCodeJSONValue.Str(path))
+                    patch?.let { put("patch", OpenCodeJSONValue.Str(it)) }
+                })
+            },
+        )
+        val firstPath = files.firstOrNull()?.first
+        val input = OpenCodeJSONValue.Object(
+            if (firstPath != null) mapOf("filePath" to OpenCodeJSONValue.Str(firstPath))
+            else emptyMap(),
+        )
+        val failed = raw.fieldString("status") in setOf("failed", "declined", "error")
+        return OpenCodeToolCall(
+            callID = raw.fieldString("id") ?: "$id:call",
+            name = "apply_patch",
+            status = if (failed) OpenCodeToolCall.Status.Error else OpenCodeToolCall.Status.Completed,
+            input = input,
+            output = emptyList(),
+            error = raw.fieldString("error"),
+            metadata = mapOf("files" to metadataFiles),
+        )
+    }
+
+    private fun turnErrorMessage(error: JsonElement?): String? {
+        if (error == null || error is JsonNull) return null
+        if (error is JsonPrimitive) return error.contentOrNull?.takeIf { it.isNotBlank() }
+        val obj = error as? JsonObject ?: return null
+        return obj.fieldString("message")
+            ?: obj.fieldString("reason")
+            ?: obj.fieldString("details")
+            ?: obj.fieldString("additionalDetails")
+    }
+
+    private fun parseModelRef(raw: String?): OpenCodeModelRef? {
+        val value = raw?.trimmedWhitespace()?.ifEmpty { null } ?: return null
+        val slash = value.indexOf('/')
+        return if (slash > 0 && slash < value.lastIndex) {
+            OpenCodeModelRef(id = value.substring(slash + 1), providerID = value.substring(0, slash))
+        } else {
+            OpenCodeModelRef(id = value, providerID = "codex")
+        }
+    }
+
+    private fun projectId(directory: String): String =
+        "codexplus:" + directory.ifBlank { "(unknown)" }
+
+    private fun projectFor(directory: String): OpenCodeProject =
+        OpenCodeProject(
+            id = projectId(directory),
+            name = ProjectMark.folderName(directory).ifEmpty { "Codex++" },
+            directory = directory,
+        )
+
+    private fun instant(element: JsonElement?): Instant {
+        val primitive = element as? JsonPrimitive ?: return Instant.EPOCH
+        if (primitive.isString) {
+            val text = primitive.contentOrNull ?: return Instant.EPOCH
+            try {
+                return Instant.parse(text)
+            } catch (_: DateTimeParseException) {
+                text.trim().toDoubleOrNull()?.let { return instantFromEpoch(it) }
+            }
+            return Instant.EPOCH
+        }
+        return primitive.doubleOrNull?.let(::instantFromEpoch) ?: Instant.EPOCH
+    }
+
+    private fun instantFromEpoch(value: Double): Instant {
+        if (!value.isFinite() || value <= 0.0) return Instant.EPOCH
+        val millis = if (value < 100_000_000_000.0) value * 1000.0 else value
+        return Instant.ofEpochMilli(millis.toLong())
+    }
+
+    private fun encodePageCursor(query: String, cursor: String): String {
+        val payload = JsonObject(mapOf("q" to JsonPrimitive(query), "c" to JsonPrimitive(cursor)))
+        return Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(WireJson.encodeToString(JsonObject.serializer(), payload).toByteArray())
+    }
+
+    private fun decodePageCursor(cursor: String): Pair<String, String>? {
+        return try {
+            val decoded = Base64.getUrlDecoder().decode(cursor).decodeToString()
+            val payload = Json.parseToJsonElement(decoded) as? JsonObject ?: return null
+            val query = payload.fieldString("q") ?: return null
+            val next = payload.fieldString("c") ?: return null
+            query to next
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun encodeHistoryCursor(cursor: HistoryCursor): String {
+        val payload = JsonObject(buildMap {
+            put("before", JsonPrimitive(cursor.before))
+            cursor.earlier?.let { put("earlier", JsonPrimitive(it)) }
+            cursor.end?.let { put("end", JsonPrimitive(it)) }
+        })
+        return Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(WireJson.encodeToString(JsonObject.serializer(), payload).toByteArray())
+    }
+
+    private fun decodeHistoryCursor(cursor: String): HistoryCursor? {
+        return try {
+            val decoded = Base64.getUrlDecoder().decode(cursor).decodeToString()
+            val payload = Json.parseToJsonElement(decoded) as? JsonObject ?: return null
+            val before = payload.fieldString("before") ?: return null
+            HistoryCursor(before, payload.fieldString("earlier"), payload.longField("end")?.toInt())
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sessionKey(server: OpenCodeServer, sessionID: String): String =
+        "${server.persistenceID}|$sessionID"
+
+    private const val COMMAND_APPROVAL = "item/commandExecution/requestApproval"
+    private const val FILE_CHANGE_APPROVAL = "item/fileChange/requestApproval"
+    private const val THREAD_SYNC_BASELINES = 8
+    private const val HISTORY_FEED_LIMIT = 3
+    private const val HISTORY_ITEM_BUDGET = 40
+    private const val PROMPT_ALIAS_LIMIT = 512
+}
+
+private fun JsonObject.fieldString(name: String): String? =
+    (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+/** `runtime` is a status string, or `threadRuntimeStatus` rendered as `{type: ...}`. */
+private fun runtimeOf(data: JsonObject): String? {
+    val runtime = data["runtime"] ?: return null
+    if (runtime is JsonPrimitive) return runtime.takeIf { it.isString }?.contentOrNull
+    val status = runtime as? JsonObject ?: return null
+    return status.fieldString("type") ?: status.fieldString("status") ?: status.fieldString("state")
+}
+
+private fun JsonObject.boolField(name: String): Boolean? =
+    (this[name] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+
+private fun JsonObject.longField(name: String): Long? {
+    val primitive = this[name] as? JsonPrimitive ?: return null
+    if (primitive.isString) return null
+    return primitive.longOrNull ?: primitive.doubleOrNull?.toLong()
+}
+
+private fun JsonObject.arrayField(name: String): List<JsonElement> =
+    (this[name] as? JsonArray)?.toList().orEmpty()
+private const val ATTENTION_THREAD_LIMIT = 8

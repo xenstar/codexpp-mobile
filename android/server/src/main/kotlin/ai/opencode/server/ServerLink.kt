@@ -5,7 +5,6 @@ import ai.opencode.core.dependencies.DependencyKey
 import ai.opencode.core.dependencies.dependency
 import ai.opencode.core.diagnostics.DiagnosticsRecorder
 import ai.opencode.core.log.AppLog
-import ai.opencode.server.live.requestHealth
 import ai.opencode.server.retry.AppPhase
 import ai.opencode.server.retry.AppPhases
 import ai.opencode.server.retry.NetworkRetry
@@ -139,7 +138,9 @@ data class ServerLinkClient(
 
         override val liveValue: ServerLinkClient by lazy {
             val store = ServerLinkStore(
-                health = { requestHealth(it) },
+                // At probe time, so the protocol-aware client is fully constructed and Codex++
+                // pairing never falls into the stock `/api/info` path.
+                health = { dependency(OpenCodeClient).health(it) },
                 resetPools = { OpenCodeTransport.liveValue.reset() },
             )
             store.followAppPhases()
@@ -469,6 +470,7 @@ class ServerLinkStore(
                 val details = mutableListOf<ConnectionFailureDetail>()
                 for (failure in failures) details += failure.connectionFailures
                 val failure = failures.firstOrNull { it.statusCode == 401 }
+                    ?: failures.firstOrNull { server.isCodexPlus && it.statusCode == 403 }
                     ?: failures.lastOrNull()
                     ?: OpenCodeClientError(OpenCodeClientError.UNREACHABLE_MESSAGE)
                 Result.failure(failure.copy(connectionFailures = details))

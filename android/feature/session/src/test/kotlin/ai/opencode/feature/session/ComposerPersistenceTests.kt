@@ -549,7 +549,7 @@ class ComposerPersistenceTests {
         firstStore.send(Action.Task) { it.readingCommands() }
         firstStore.receive(Action.AgentsRequested)
         firstStore.receiveNoCommands()
-        firstStore.receive({ it is Action.AgentsResponse }, "agentsResponse")
+        firstStore.receiveNoAgents()
         firstStore.send(Action.SendTapped) {
             val oldSignal = it.workingRunSignal
             it.copy(runWorkGeneration = 1, outboxDraftID = firstID, isAwaitingReply = true, lastSentItemID = firstID, sendGeneration = 1)
@@ -671,7 +671,7 @@ class ComposerPersistenceTests {
                 ).withRequestLoadAttempt(RequestDockFeature.State.LoadAttempt.Initial)
             }
             relaunchedStore.receive(Action.PromptAdmitted(sessionID = createdSession.id, messageID = firstID, requestEpoch = 1)) { it.admitted(firstID) }
-            relaunchedStore.receive({ it is Action.AgentsResponse }, "agentsResponse")
+            relaunchedStore.receiveNoAgents()
             relaunchedStore.receive(Action.PendingInputsRequested(sessionID = createdSession.id))
             relaunchedStore.send(Action.RequestsConnectionChanged(false)) {
                 it.withRequestsConnectionIsAvailable(false)
@@ -717,7 +717,7 @@ class ComposerPersistenceTests {
         firstStore.send(Action.Task) { it.readingCommands() }
         firstStore.receive(Action.AgentsRequested)
         firstStore.receiveNoCommands()
-        firstStore.receive({ it is Action.AgentsResponse }, "agentsResponse")
+        firstStore.receiveNoAgents()
         firstStore.send(Action.SendTapped) {
             val oldSignal = it.workingRunSignal
             it.copy(runWorkGeneration = 1, outboxDraftID = firstID, isAwaitingReply = true, lastSentItemID = firstID, sendGeneration = 1)

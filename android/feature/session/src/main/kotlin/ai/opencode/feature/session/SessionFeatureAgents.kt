@@ -11,6 +11,7 @@ import ai.opencode.core.strings.localized
 import ai.opencode.feature.session.SessionFeature.Action
 import ai.opencode.feature.session.SessionFeature.State
 import ai.opencode.feature.composer.AgentPickerSharedKeys
+import ai.opencode.feature.composer.AgentMenuEmpty
 import ai.opencode.core.sharing.SharedKeys
 import ai.opencode.server.OpenCodeClientError
 import ai.opencode.server.OpenCodeServer
@@ -18,6 +19,7 @@ import ai.opencode.server.model.AgentDisplayName
 import ai.opencode.server.model.OpenCodeAutocompleteAgent
 import ai.opencode.server.model.OpenCodeModel
 import ai.opencode.server.model.OpenCodeModelRef
+import ai.opencode.server.model.OpenCodeSession
 import ai.opencode.server.model.model
 import ai.opencode.server.model.savedLevel
 import kotlinx.coroutines.currentCoroutineContext
@@ -42,12 +44,25 @@ data class AgentSelectionState(
      * composer expands) asks only for another folder's.
      */
     val listedDirectory: ListedDirectory? = null,
+    /**
+     * The folder the last agents request answered for, an empty or failed answer included: what
+     * tells the menu apart from a list still loading. Null before the first answer.
+     */
+    val answeredDirectory: ListedDirectory? = null,
+    /** That answer failed: no list could be read (the menu says so instead of loading forever). */
+    val answerFailed: Boolean = false,
     /** The server's default model, for a draft whose agent names none. */
     val defaultModel: OpenCodeModel? = null,
     /** A draft's hand-picked model for each agent it was picked under, brought back when that agent is picked again. */
     val draftModelPicks: Map<String, OpenCodeModelRef> = emptyMap(),
     val isEnabled: Shared<Boolean> = shared(SharedKeys.agentSelection),
     val sessionAgents: Shared<Map<String, String>> = shared(AgentPickerSharedKeys.sessionAgents),
+    /**
+     * Picks made in this run that the server has not been told about yet. Only these outrank the
+     * agent the server reports for the session; a remembered pick from an earlier run on a
+     * Codex++ server gives way to the desktop's permission mode (see [adoptDesktopAgent]).
+     */
+    val waitingPicks: Map<String, String> = emptyMap(),
     val defaultAgentID: Shared<String> = shared(AgentPickerSharedKeys.defaultAgentID),
     val knownPrimaryAgents: Shared<List<OpenCodeAutocompleteAgent>> = shared(AgentPickerSharedKeys.knownPrimaryAgents),
 )
@@ -101,7 +116,12 @@ internal fun SessionFeature.reduceAgents(state: State, action: Action): Reduced<
         if (!state.agentSelection.isEnabled.value) {
             Reduced(state)
         } else {
-            Reduced(state.copy(agentSelection = state.agentSelection.copy(listedDirectory = null)), Effect.send(Action.AgentsRequested))
+            Reduced(
+                state.copy(
+                    agentSelection = state.agentSelection.copy(listedDirectory = null, answeredDirectory = null, answerFailed = false),
+                ),
+                Effect.send(Action.AgentsRequested),
+            )
         }
 
     is Action.AgentsResponse -> {
@@ -120,13 +140,27 @@ internal fun SessionFeature.reduceAgents(state: State, action: Action): Reduced<
                 if (agents.isNotEmpty() && next.knownPrimaryAgents != agents) {
                     next.agentSelection.knownPrimaryAgents.set(agents)
                 }
+                if (next.agentSelection.answeredDirectory != listed || next.agentSelection.answerFailed) {
+                    next = next.copy(agentSelection = next.agentSelection.copy(answeredDirectory = listed, answerFailed = false))
+                }
                 Reduced(next)
             }
         } else {
             val error = action.result.exceptionOrNull()
             val summary = (error as? OpenCodeClientError)?.logSummary ?: error?.let { it::class.java.simpleName } ?: "client error"
             AppLog.network.notice("Couldn’t load agents: $summary")
-            Reduced(state)
+            // A list already shown stays; with none, the menu says the read failed instead of loading.
+            val failed = state.primaryAgents.isEmpty()
+            Reduced(
+                if (failed) {
+                    state.copy(
+                        agentSelection = state.agentSelection.copy(
+                            answeredDirectory = ListedDirectory(state.effectiveDirectory),
+                            answerFailed = true,
+                        ),
+                    )
+                } else state,
+            )
         }
     }
 
@@ -139,7 +173,13 @@ internal fun SessionFeature.reduceAgents(state: State, action: Action): Reduced<
             val session = state.session
             if (session != null) {
                 state.agentSelection.sessionAgents.update { it + (session.id to id) }
-                Reduced(state)
+                Reduced(
+                    state.copy(
+                        agentSelection = state.agentSelection.copy(
+                            waitingPicks = state.agentSelection.waitingPicks + (session.id to id),
+                        ),
+                    ),
+                )
             } else {
                 Reduced(state.pickingDraftAgent(id))
             }
@@ -182,18 +222,27 @@ internal fun SessionFeature.applyQueuedAgentPick(agent: String, sessionID: Strin
 /** A draft's pick (or the default it started with) becomes its session's. */
 internal fun SessionFeature.adoptDraftAgent(sessionID: String, state: State): State {
     val picked = state.draftAgent
-    val next = state.withDraftAgent(null)
-    if (!next.agentSelection.isEnabled.value) return next
-    val agent = picked ?: next.defaultAgentID.ifEmpty { null } ?: return next
-    if (next.sessionAgents[sessionID] != agent) {
-        next.agentSelection.sessionAgents.update { it + (sessionID to agent) }
-    }
-    return next
+    val cleared = state.withDraftAgent(null)
+    if (!cleared.agentSelection.isEnabled.value) return cleared
+    val agent = picked ?: cleared.defaultAgentID.ifEmpty { null } ?: return cleared
+    if (cleared.sessionAgents[sessionID] == agent) return cleared
+    cleared.agentSelection.sessionAgents.update { it + (sessionID to agent) }
+    return cleared.copy(
+        agentSelection = cleared.agentSelection.copy(waitingPicks = cleared.agentSelection.waitingPicks + (sessionID to agent)),
+    )
 }
 
 // region `SessionFeature.State` members
 
 val State.primaryAgents: List<OpenCodeAutocompleteAgent> get() = agentSelection.primaryAgents
+
+/** What the agent menu shows when the server listed no agents. */
+val State.agentMenuEmpty: AgentMenuEmpty get() = when {
+    agentSelection.answeredDirectory != ListedDirectory(effectiveDirectory) -> AgentMenuEmpty.loading
+    agentSelection.answerFailed -> AgentMenuEmpty.failed
+    else -> AgentMenuEmpty.none
+}
+
 fun State.withPrimaryAgents(value: List<OpenCodeAutocompleteAgent>): State {
     val next = copy(agentSelection = agentSelection.copy(primaryAgents = value))
     val model = currentModel
@@ -218,6 +267,11 @@ val State.knownPrimaryAgents: List<OpenCodeAutocompleteAgent> get() = agentSelec
 /** The server has [agent] for [sessionID]. The pick stays remembered; it no longer waits once it matches. */
 fun State.agentApplied(agent: String, sessionID: String): State {
     var next = this
+    // The server has the pick now: it stops waiting, and a pick that matches the server's agent is
+    // no longer remembered — the composer follows the agent the server reports from here on.
+    val waiting = next.agentSelection.waitingPicks
+    if (sessionID in waiting) next = next.copy(agentSelection = next.agentSelection.copy(waitingPicks = waiting - sessionID))
+    if (next.sessionAgents[sessionID] == agent) next.agentSelection.sessionAgents.update { it - sessionID }
     val index = familySessions.indexOfFirst { it.id == sessionID }
     if (index >= 0 && familySessions[index].agent != agent) {
         next = next.copy(familySessions = familySessions.toMutableList().also { it[index] = it[index].copy(agent = agent) })
@@ -225,6 +279,20 @@ fun State.agentApplied(agent: String, sessionID: String): State {
     val session = next.session
     if (session != null && session.id == sessionID && session.agent != agent) next = next.copy(session = session.copy(agent = agent))
     return next
+}
+
+/**
+ * Codex++ reports the desktop's permission mode as the session's agent, and it is a setting the
+ * desktop itself can change at any time. A pick this run is still waiting to apply outranks it;
+ * any other remembered pick (from an earlier run) that the server no longer reports is dropped so
+ * the composer shows the desktop's mode and the next send does not switch the desktop back.
+ */
+fun State.adoptDesktopAgent(observed: OpenCodeSession): State {
+    val serverAgent = observed.agent ?: return this
+    val pick = sessionAgents[observed.id] ?: return this
+    if (pick == serverAgent || agentSelection.waitingPicks[observed.id] == pick) return this
+    agentSelection.sessionAgents.update { it - observed.id }
+    return copy(agentSelection = agentSelection.copy(waitingPicks = agentSelection.waitingPicks - observed.id))
 }
 
 /**

@@ -1,13 +1,9 @@
-# Checks every pull request and push to dev. A changes job decides which projects to check, so a
-# relay-only change doesn't build Android. Nothing here holds a secret or an OIDC token. A push to
-# dev that touches android/ also publishes the debug APK as the rolling android/dev-latest
-# pre-release. Releases are android-release.yml and ios-release.yml (iOS builds in Xcode Cloud).
+# Checks every pull request and manual run. A changes job decides which projects to check, so a
+# relay-only change doesn't build Android. Nothing here holds a secret or an OIDC token.
 name: CI
 
 on:
   pull_request:
-  push:
-    branches: [dev]
   workflow_dispatch:
 
 concurrency:
@@ -47,7 +43,7 @@ jobs:
   android:
     needs: changes
     if: needs.changes.outputs.android == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       OC_VERSION_CODE: ${{ github.run_number }}
@@ -73,8 +69,8 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
-          # Only dev writes the cache, so pull requests can't evict or poison it.
-          cache-read-only: ${{ github.ref != 'refs/heads/dev' }}
+          # Pull requests can read the cache but cannot write it.
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
 
       - name: Prefer Google's Maven Central mirror
         run: install -Dm644 .github/gradle/maven-mirror.init.gradle.kts "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/maven-mirror.init.gradle.kts"
@@ -121,35 +117,3 @@ jobs:
       - run: bun run typecheck
       - run: bun test
       - run: bun run deploy:dry-run
-
-  android-dev-latest:
-    needs: [changes, android]
-    if: github.ref == 'refs/heads/dev' && github.event_name == 'push' && needs.changes.outputs.android == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    concurrency:
-      group: publish-android-dev-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - name: Short SHA
-        run: echo "SHORT=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: opencode-android-${{ env.SHORT }}
-
-      - name: Update the android/dev-latest pre-release
-        run: |
-          cp "opencode-android-${SHORT}.apk" opencode-android.apk
-          title="Android dev-latest · ${SHORT}"
-          notes="Debug build of dev at ${GITHUB_SHA} (version 0.1.0-${SHORT}, code ${GITHUB_RUN_NUMBER}). Install steps: see the README's \"Try it on Android\"."
-          if gh release view android/dev-latest > /dev/null 2>&1; then
-            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/android/dev-latest" -f sha="${GITHUB_SHA}" -F force=true > /dev/null
-            gh release edit android/dev-latest --title "$title" --notes "$notes" --prerelease
-            gh release upload android/dev-latest opencode-android.apk --clobber
-          else
-            gh release create android/dev-latest opencode-android.apk --prerelease --latest=false --target "${GITHUB_SHA}" --title "$title" --notes "$notes"
-          fi

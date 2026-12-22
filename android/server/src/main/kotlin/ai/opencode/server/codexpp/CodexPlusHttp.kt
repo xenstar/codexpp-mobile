@@ -1,0 +1,391 @@
+package ai.opencode.server.codexpp
+
+import ai.opencode.core.dependencies.dependency
+import ai.opencode.core.log.AppLog
+import ai.opencode.core.strings.localized
+import ai.opencode.server.ConnectionFailureDetail
+import ai.opencode.server.OpenCodeClientError
+import ai.opencode.server.OpenCodeServer
+import ai.opencode.server.OpenCodeTransport
+import ai.opencode.server.R
+import ai.opencode.server.ServerLinkClient
+import ai.opencode.server.UrlErrorCode
+import ai.opencode.server.internal.WireJson
+import ai.opencode.server.live.awaitResponse
+import ai.opencode.server.live.transportError
+import ai.opencode.server.live.withTimeout
+import ai.opencode.server.retry.ServerContact
+import ai.opencode.server.retry.TransportFailure
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import java.io.IOException
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.X509TrustManager
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+private val JSON_MEDIA_TYPE = "application/json".toMediaType()
+
+/** One pinned TLS identity per fingerprint, so OkHttp's pooled connections stay reusable. */
+private class PinnedTls(
+    val socketFactory: SSLSocketFactory,
+    val manager: X509TrustManager,
+    val verifier: HostnameVerifier,
+)
+
+private val pinnedTlsByFingerprint = ConcurrentHashMap<String, PinnedTls>()
+
+/**
+ * One authenticated Codex++ envelope request. It deliberately uses the shared transport pools
+ * (so tests and connection resets still work) without going through the stock OpenCode client.
+ */
+internal suspend fun codexPlusRequest(
+    server: OpenCodeServer,
+    method: String,
+    path: String,
+    query: List<Pair<String, String>> = emptyList(),
+    body: JsonElement? = null,
+    timeout: Duration = 10.seconds,
+    followsRedirects: Boolean = false,
+    isConnectionProbe: Boolean = false,
+    longPoll: Boolean = false,
+    allowEmpty: Boolean = false,
+): JsonElement {
+    val link = dependency(ServerLinkClient)
+    val target = if (isConnectionProbe) server else link.route(server)
+    val url = target.endpoint(path, query) ?: throw OpenCodeClientError(localized(R.string.server_error_invalid_url))
+    val builder = Request.Builder()
+        .url(url)
+        .method(
+            method,
+            body?.let { WireJson.encodeToString(JsonElement.serializer(), it).toByteArray().toRequestBody(JSON_MEDIA_TYPE) }
+                ?: if (method == "POST" || method == "PUT" || method == "PATCH") {
+                    ByteArray(0).toRequestBody(null)
+                } else {
+                    null
+                },
+        )
+        .header("Accept", "application/json")
+    target.authorize(builder)
+
+    val transport = dependency(OpenCodeTransport)
+    val base = if (longPoll) transport.longPoll else transport.request
+    val response = try {
+        base
+            .withCodexPlusPin(target)
+            .withTimeout(timeout, followsRedirects = false)
+            .newCall(builder.build())
+            .awaitResponse()
+    } catch (error: IOException) {
+        val failure = TransportFailure.of(error, url, ServerContact.shared)
+        var clientError = transportError(error, failure)
+        if (isConnectionProbe) {
+            val addresses = if (clientError.statusCode == null) ConnectionFailureDetail.resolve(url.host) else emptyList()
+            clientError = clientError.copy(
+                connectionFailures = listOf(ConnectionFailureDetail(url, clientError, addresses)),
+            )
+        }
+        throw clientError
+    }
+
+    // Callers (session effects) run on the main dispatcher and a thread view can be megabytes, so
+    // decoding and parsing never happen there.
+    val root = withContext(Dispatchers.Default) { parseObject(response.body.decodeToString(), allowEmpty) }
+    if (response.code !in 200..299) {
+        val envelopeError = root?.string("error")
+        throw codexPlusStatusError(
+            status = response.code,
+            retryAfter = response.headers["Retry-After"],
+            envelopeError = envelopeError,
+        )
+    }
+    val ok = root?.get("ok") as? JsonPrimitive
+    if (root == null || ok?.booleanOrNull != true) {
+        val envelopeError = root?.string("error")
+        if (envelopeError != null) {
+            throw OpenCodeClientError(
+                message = safeRemoteMessage(envelopeError) ?: "Codex++ rejected the request.",
+                statusCode = response.code.takeIf { it != 200 },
+            )
+        }
+        throw OpenCodeClientError("The server did not return a Codex++ response.", statusCode = response.code)
+    }
+    ServerContact.shared.heard(target.persistenceID, response.url)
+    link.noteAnswer(if (isConnectionProbe) null else target.persistenceID)
+    return root["data"] ?: JsonNull
+}
+
+private fun parseObject(text: String, allowEmpty: Boolean): JsonObject? {
+    if (text.isBlank()) return if (allowEmpty) JsonObject(emptyMap()) else null
+    return try {
+        Json.parseToJsonElement(text) as? JsonObject
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun JsonObject.string(name: String): String? =
+    (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+private fun safeRemoteMessage(raw: String?): String? =
+    raw?.trim()?.replace(Regex("\\s+"), " ")?.take(240)?.ifEmpty { null }
+
+private fun codexPlusStatusError(status: Int, retryAfter: String?, envelopeError: String?): OpenCodeClientError {
+    val message = when (status) {
+        401 -> localized(R.string.server_error_credentials_rejected)
+        403 -> "This phone's Codex++ pairing does not allow that action."
+        400 -> safeRemoteMessage(envelopeError) ?: "Codex++ rejected the request."
+        else -> "Codex++ returned HTTP $status."
+    }
+    return OpenCodeClientError(
+        message = message,
+        statusCode = status,
+        retryAfter = OpenCodeClientError.retryAfter(retryAfter),
+    )
+}
+
+/**
+ * Installs a leaf-certificate pin from the pairing link without touching the process-wide TLS
+ * verifier. The verifier accepts a session only when that same pinned leaf is present.
+ */
+private fun OkHttpClient.withCodexPlusPin(server: OpenCodeServer): OkHttpClient {
+    val pin = server.certificateFingerprint?.let(::normalizeCodexPlusFingerprint) ?: return this
+    // OkHttp compares the socket factory and hostname verifier by identity when deciding whether
+    // a pooled connection may be reused. Minting them per request silently disabled keep-alive
+    // (one TLS handshake per call); share one instance per pin instead.
+    val pinned = pinnedTlsByFingerprint.computeIfAbsent(pin, ::pinnedTls)
+    return newBuilder()
+        .sslSocketFactory(pinned.socketFactory, pinned.manager)
+        .hostnameVerifier(pinned.verifier)
+        .build()
+}
+
+private fun pinnedTls(pin: String): PinnedTls {
+    val expected = pin.hexBytes()
+    val manager = object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            throw CertificateException("Client certificates are not accepted by Codex++.")
+        }
+
+        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+            val leaf = chain?.firstOrNull() ?: throw CertificateException("The server sent no certificate.")
+            if (!MessageDigest.isEqual(sha256(leaf.encoded), expected)) {
+                throw CertificateException("The server certificate does not match the Codex++ pairing pin.")
+            }
+        }
+
+        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+    }
+    val context = SSLContext.getInstance("TLS")
+    context.init(null, arrayOf(manager), null)
+    val verifier = HostnameVerifier { _, session ->
+        try {
+            val leaf = session.peerCertificates.firstOrNull() as? X509Certificate ?: return@HostnameVerifier false
+            MessageDigest.isEqual(sha256(leaf.encoded), expected)
+        } catch (_: Exception) {
+            false
+        }
+    }
+    return PinnedTls(context.socketFactory, manager, verifier)
+}
+
+internal fun normalizeCodexPlusFingerprint(raw: String): String? {
+    val normalized = raw.trim().replace(":", "").lowercase()
+    return normalized.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+}
+
+private fun String.hexBytes(): ByteArray =
+    ByteArray(length / 2) { index -> substring(index * 2, index * 2 + 2).toInt(16).toByte() }
+
+private fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
+
+internal fun codexPlusUnsupported(message: String): OpenCodeClientError =
+    OpenCodeClientError(message = message, isUnsupported = true)
+
+/**
+ * One-shot incremental thread read: opens the Codex++ thread stream with `sync=1` and, when
+ * [baseline] is present, its prefix as `have`; waits for the first frame; and acknowledges it
+ * before closing. The first frame is a `delta` merged against [baseline] or, when there is no
+ * usable baseline, a full `view` that seeds the next one ([CodexPlusThreadSync.accept] /
+ * [CodexPlusThreadSync.acceptView] decide).
+ *
+ * Returns an [CodexPlusThreadStreamOutcome]: an accepted frame, or an empty outcome whose
+ * [CodexPlusThreadStreamOutcome.unusable] flag says whether the server answered in a way that
+ * disproves the held baseline (a rejected or malformed frame) as opposed to a transient transport
+ * failure or a stream with no source. Either way the caller reads a full thread GET. 401/403
+ * handshake answers and `revoked` frames throw the auth error instead, so an invalid pairing is
+ * never hidden by a fallback read. The shared event-stream client is never shut down.
+ */
+internal data class CodexPlusThreadStreamOutcome(
+    val accepted: CodexPlusThreadSync.Accepted?,
+    /** True when the server answered with a frame that did not validate against the baseline. */
+    val unusable: Boolean,
+) {
+    companion object {
+        val Unavailable = CodexPlusThreadStreamOutcome(accepted = null, unusable = false)
+        val Unusable = CodexPlusThreadStreamOutcome(accepted = null, unusable = true)
+    }
+}
+
+internal suspend fun readCodexPlusThreadFrame(
+    server: OpenCodeServer,
+    sessionID: String,
+    baseline: CodexPlusThreadSync.Baseline?,
+    timeout: Duration = 10.seconds,
+): CodexPlusThreadStreamOutcome {
+    val link = dependency(ServerLinkClient)
+    val target = link.route(server)
+    val url = target.endpoint(
+        "/api/threads/$sessionID/stream",
+        buildList {
+            add("sync" to "1")
+            baseline?.prefix?.takeIf { it.isNotEmpty() }?.let { add("have" to it) }
+        },
+    ) ?: throw OpenCodeClientError(localized(R.string.server_error_invalid_url))
+    val builder = Request.Builder().url(url).get()
+    target.authorize(builder)
+    val request = builder.build()
+    val client = dependency(OpenCodeTransport).eventStream.withCodexPlusPin(target)
+    val outcomeLogged = AtomicBoolean(false)
+    fun logFallback(reason: String) {
+        if (outcomeLogged.compareAndSet(false, true)) {
+            AppLog.network.info { "codex++ thread stream: fallback ($reason)" }
+        }
+    }
+
+    val outcome = withTimeoutOrNull(timeout) {
+        suspendCancellableCoroutine<CodexPlusThreadStreamOutcome> { continuation ->
+            val finished = AtomicBoolean(false)
+            val socketRef = AtomicReference<WebSocket?>(null)
+            fun settle(result: Result<CodexPlusThreadStreamOutcome>) {
+                if (!finished.compareAndSet(false, true)) return
+                if (continuation.isActive) continuation.resumeWith(result)
+            }
+            fun closeNormally(webSocket: WebSocket) {
+                runCatching { webSocket.close(1000, null) }
+            }
+            val listener = object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val frame = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                    if (frame == null) {
+                        logFallback("malformed")
+                        closeNormally(webSocket)
+                        settle(Result.success(CodexPlusThreadStreamOutcome.Unusable))
+                        return
+                    }
+                    when {
+                        CodexPlusThreadSync.isPong(frame) -> return
+                        CodexPlusThreadSync.isRevoked(frame) -> {
+                            AppLog.network.notice { "codex++ thread stream: auth refused (revoked)" }
+                            outcomeLogged.set(true)
+                            closeNormally(webSocket)
+                            settle(
+                                Result.failure(
+                                    OpenCodeClientError(
+                                        localized(R.string.server_error_credentials_rejected),
+                                        statusCode = 401,
+                                    ),
+                                ),
+                            )
+                        }
+                        else -> {
+                            val merged = (baseline?.let { CodexPlusThreadSync.accept(it, frame, sessionID) })
+                                ?: CodexPlusThreadSync.acceptView(frame, sessionID)
+                            if (merged != null) {
+                                val kind = if ((frame["type"] as? JsonPrimitive)?.contentOrNull == "view") "view" else "delta"
+                                AppLog.network.info { "codex++ thread stream: $kind accepted" }
+                                outcomeLogged.set(true)
+                                runCatching { webSocket.send("""{"ack":${merged.seq}}""") }
+                            } else {
+                                val type = when ((frame["type"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull) {
+                                    "view", "delta", "error", "closed", "revoked", "pong" -> (frame["type"] as JsonPrimitive).content
+                                    else -> "other"
+                                }
+                                logFallback("frame=$type")
+                                closeNormally(webSocket)
+                                // A rejected `delta`/`view` means the held baseline no longer matches
+                                // the server; `error`/`closed` only say the stream has no source now.
+                                val unusable = type == "delta" || type == "view"
+                                settle(Result.success(if (unusable) CodexPlusThreadStreamOutcome.Unusable else CodexPlusThreadStreamOutcome.Unavailable))
+                                return
+                            }
+                            closeNormally(webSocket)
+                            settle(Result.success(CodexPlusThreadStreamOutcome(merged, unusable = false)))
+                        }
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    onMessage(webSocket, bytes.utf8())
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    closeNormally(webSocket)
+                    logFallback("closed")
+                    settle(Result.success(CodexPlusThreadStreamOutcome.Unavailable))
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    logFallback("closed")
+                    settle(Result.success(CodexPlusThreadStreamOutcome.Unavailable))
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val status = response?.code
+                    if (status == 401 || status == 403) {
+                        AppLog.network.notice { "codex++ thread stream: auth refused (HTTP $status)" }
+                        outcomeLogged.set(true)
+                        settle(
+                            Result.failure(
+                                codexPlusStatusError(status, response?.header("Retry-After"), null),
+                            ),
+                        )
+                    } else {
+                        // Missing route (an older desktop), a refused upgrade or a transport error:
+                        // the full GET is the fallback and reports its own failure if it has one.
+                        logFallback(if (status != null) "upgrade=HTTP $status" else "transport=${t::class.java.simpleName}")
+                        settle(Result.success(CodexPlusThreadStreamOutcome.Unavailable))
+                    }
+                }
+            }
+            continuation.invokeOnCancellation { socketRef.get()?.cancel() }
+            val socket = client.newWebSocket(request, listener)
+            socketRef.set(socket)
+            if (continuation.isCancelled) socket.cancel()
+        }
+    }
+    if (outcome?.accepted != null) {
+        ServerContact.shared.heard(target.persistenceID, url)
+        link.noteAnswer(target.persistenceID)
+    } else if (outcome == null) {
+        logFallback("timeout")
+    }
+    return outcome ?: CodexPlusThreadStreamOutcome.Unavailable
+}

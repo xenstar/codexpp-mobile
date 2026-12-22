@@ -86,6 +86,8 @@ import ai.opencode.server.live.requestViewSession
 import ai.opencode.server.live.requestWaitForIdle
 import ai.opencode.server.live.subscribeEventsSharingWindows
 import ai.opencode.server.live.uploadFile
+import ai.opencode.server.codexpp.CodexPlusAdapter
+import ai.opencode.server.codexpp.codexPlusUnsupported
 import ai.opencode.server.model.FileReadTarget
 import ai.opencode.server.model.OpenCodeAutocompleteAgent
 import ai.opencode.server.model.OpenCodeAutocompleteCommand
@@ -121,7 +123,9 @@ import ai.opencode.server.model.OpenCodeShellOutputPage
 import ai.opencode.server.model.OpenCodeTranscriptItem
 import ai.opencode.server.model.OpenCodeTranscriptPage
 import ai.opencode.server.model.OpenCodeUploadEvent
+import ai.opencode.server.retry.RequestIdempotency
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonObject
 import java.io.File
 import ai.opencode.server.live.requestActivateCredential
@@ -174,6 +178,12 @@ data class OpenCodeClient(
         delivery: OpenCodeDelivery,
     ) -> Unit,
     val sendDeliveredPrompt: suspend (server: OpenCodeServer, sessionID: String, text: String, delivery: OpenCodeDelivery?) -> String,
+    /**
+     * What a retry of this server's prompt POST may assume once a failure leaves its outcome
+     * open. [RequestIdempotency.Idempotent] only when the server admits the client message ID;
+     * a text-only send (Codex++) cannot tell a replay from a new prompt and is Unsafe.
+     */
+    val promptSendIdempotency: (server: OpenCodeServer) -> RequestIdempotency = { RequestIdempotency.Idempotent },
     /** The first completed assistant text after `afterMessageID`, or null when the run produced none. */
     val assistantReply: suspend (server: OpenCodeServer, sessionID: String, afterMessageID: String) -> String?,
     /** The reply of the run a prompt was steered into, past later voice delegations. */
@@ -436,7 +446,7 @@ data class OpenCodeClient(
             offersPush = ::requestOffersPush,
             mutedPushSessions = ::requestMutedPushSessions,
             setPushSessionMuted = ::requestSetPushSessionMuted,
-        )
+        ).withCodexPlus()
 
         /**
          * Inert: endpoints a test doesn't override throw `AssertionError`, except routine reads
@@ -542,3 +552,208 @@ data class OpenCodeClient(
         private fun unimplemented(name: String): Nothing = throw AssertionError("Unimplemented: OpenCodeClient.$name")
     }
 }
+
+/**
+ * Routes calls made for a saved Codex++ server to [CodexPlusAdapter]. Stock servers take the
+ * original paths untouched; a Codex++ server never reaches stock routes through this client.
+ */
+private fun OpenCodeClient.withCodexPlus(): OpenCodeClient = copy(
+    health = { server -> if (server.isCodexPlus) CodexPlusAdapter.health(server) else health(server) },
+    redeemPairing = { link ->
+        if (link.protocol == OpenCodeProtocol.CodexPlus) {
+            val validated = link.validatedCodexPlus()
+                ?: throw OpenCodeClientError("Invalid Codex++ pairing link.")
+            CodexPlusAdapter.redeemPairing(validated)
+        } else redeemPairing(link)
+    },
+    homeSnapshot = { server ->
+        if (server.isCodexPlus) CodexPlusAdapter.homeSnapshot(server) else homeSnapshot(server)
+    },
+    activeSessionParents = { server, activeIDs, roots ->
+        if (server.isCodexPlus) emptyMap() else activeSessionParents(server, activeIDs, roots)
+    },
+    homeAttention = { server, roots, directories ->
+        if (server.isCodexPlus) CodexPlusAdapter.attention(server, roots, directories) else homeAttention(server, roots, directories)
+    },
+    searchSessions = { server, query, limit ->
+        if (server.isCodexPlus) {
+            CodexPlusAdapter.sessionPage(server, OpenCodeSessionPageRequest.Search(query), limit).sessions
+        } else {
+            searchSessions(server, query, limit)
+        }
+    },
+    sessionPage = { server, request, limit ->
+        if (server.isCodexPlus) CodexPlusAdapter.sessionPage(server, request, limit) else sessionPage(server, request, limit)
+    },
+    transcript = { server, sessionID, limit ->
+        if (server.isCodexPlus) CodexPlusAdapter.transcript(server, sessionID, limit) else transcript(server, sessionID, limit)
+    },
+    message = { server, sessionID, messageID ->
+        if (server.isCodexPlus) CodexPlusAdapter.message(server, sessionID, messageID) else message(server, sessionID, messageID)
+    },
+    sendPrompt = { server, sessionID, text, attachments, files, messageID, delivery ->
+        if (server.isCodexPlus) {
+            CodexPlusAdapter.sendPrompt(server, sessionID, text, attachments, files, messageID, delivery)
+        } else {
+            sendPrompt(server, sessionID, text, attachments, files, messageID, delivery)
+        }
+    },
+    sendDeliveredPrompt = { server, sessionID, text, delivery ->
+        if (server.isCodexPlus) {
+            CodexPlusAdapter.sendDeliveredPrompt(server, sessionID, text, delivery)
+        } else {
+            sendDeliveredPrompt(server, sessionID, text, delivery)
+        }
+    },
+    promptSendIdempotency = { server ->
+        if (server.isCodexPlus) RequestIdempotency.Unsafe else promptSendIdempotency(server)
+    },
+    assistantReply = { server, sessionID, afterMessageID ->
+        if (server.isCodexPlus) null else assistantReply(server, sessionID, afterMessageID)
+    },
+    runReply = { server, sessionID, afterMessageID ->
+        if (server.isCodexPlus) null else runReply(server, sessionID, afterMessageID)
+    },
+    uploadFile = { server, directory, file, name ->
+        if (server.isCodexPlus) {
+            flow { throw codexPlusUnsupported("Attachments and file uploads are not supported by Codex++ yet.") }
+        } else {
+            uploadFile(server, directory, file, name)
+        }
+    },
+    isSessionActive = { server, sessionID ->
+        if (server.isCodexPlus) CodexPlusAdapter.isSessionActive(server, sessionID) else isSessionActive(server, sessionID)
+    },
+    interrupt = { server, sessionID ->
+        if (server.isCodexPlus) CodexPlusAdapter.interrupt(server, sessionID) else interrupt(server, sessionID)
+    },
+    createSession = { server, directory, id ->
+        if (server.isCodexPlus) CodexPlusAdapter.createSession(server, directory, id) else createSession(server, directory, id)
+    },
+    sessionFamily = { server, root ->
+        if (server.isCodexPlus) CodexPlusAdapter.sessionFamily(server, root) else sessionFamily(server, root)
+    },
+    getSession = { server, sessionID ->
+        if (server.isCodexPlus) CodexPlusAdapter.getSession(server, sessionID) else getSession(server, sessionID)
+    },
+    historyPage = { server, sessionID, cursor ->
+        if (server.isCodexPlus) CodexPlusAdapter.historyPage(server, sessionID, cursor) else historyPage(server, sessionID, cursor)
+    },
+    defaultDirectory = { server ->
+        if (server.isCodexPlus) CodexPlusAdapter.defaultDirectory(server) else defaultDirectory(server)
+    },
+    events = { server ->
+        if (server.isCodexPlus) CodexPlusAdapter.events(server) else events(server)
+    },
+    // Codex++ has no equivalents for these stock reads yet. Inert values keep stock screens from
+    // calling stock routes, while the transport guard still rejects any unstubbed mutation.
+    runningShells = { server, directory ->
+        if (server.isCodexPlus) emptyList() else runningShells(server, directory)
+    },
+    runningJobs = { server, sessionID ->
+        if (server.isCodexPlus) emptyList() else runningJobs(server, sessionID)
+    },
+    goal = { server, directory, sessionID ->
+        if (server.isCodexPlus) null else goal(server, directory, sessionID)
+    },
+    viewSession = { server, sessionID, idle ->
+        if (!server.isCodexPlus) viewSession(server, sessionID, idle)
+    },
+    waitForIdle = { server, sessionID ->
+        if (server.isCodexPlus) CodexPlusAdapter.waitForIdle(server, sessionID) else waitForIdle(server, sessionID)
+    },
+    runMessages = { server, sessionID, cursor ->
+        if (server.isCodexPlus) OpenCodeRunMessagesPage(emptyList(), null) else runMessages(server, sessionID, cursor)
+    },
+    switchModel = { server, sessionID, model ->
+        if (server.isCodexPlus) {
+            CodexPlusAdapter.switchModel(server, sessionID, model)
+        } else {
+            switchModel(server, sessionID, model)
+        }
+    },
+    switchAgent = { server, sessionID, agent ->
+        if (server.isCodexPlus) {
+            CodexPlusAdapter.switchAgent(server, sessionID, agent)
+        } else {
+            switchAgent(server, sessionID, agent)
+        }
+    },
+    contextUsage = { server, sessionID ->
+        if (server.isCodexPlus) OpenCodeContextReading.Inconclusive else contextUsage(server, sessionID)
+    },
+    modelCatalog = { server, directory ->
+        if (server.isCodexPlus) CodexPlusAdapter.modelCatalog(server, directory) else modelCatalog(server, directory)
+    },
+    listDirectory = { server, path ->
+        if (server.isCodexPlus) OpenCodeDirectoryListing(path.orEmpty(), emptyList()) else listDirectory(server, path)
+    },
+    familyPendingRequests = { server, sessionIDs, directory ->
+        if (server.isCodexPlus) {
+            CodexPlusAdapter.pendingRequests(server, sessionIDs)
+        } else {
+            familyPendingRequests(server, sessionIDs, directory)
+        }
+    },
+    replyPermission = { server, sessionID, requestID, reply, message ->
+        if (server.isCodexPlus) {
+            CodexPlusAdapter.replyPermission(server, sessionID, requestID, reply, message)
+        } else {
+            requestReplyPermission(server, sessionID, requestID, reply, message)
+        }
+    },
+    replyForm = { server, sessionID, formID, answer ->
+        if (server.isCodexPlus) {
+            throw codexPlusUnsupported("Codex++ questions and forms are not supported on Android yet.")
+        } else {
+            requestReplyForm(server, sessionID, formID, answer)
+        }
+    },
+    cancelForm = { server, sessionID, formID, message ->
+        if (server.isCodexPlus) {
+            throw codexPlusUnsupported("Codex++ questions and forms are not supported on Android yet.")
+        } else {
+            requestCancelForm(server, sessionID, formID, message)
+        }
+    },
+    pendingInputs = { server, sessionID ->
+        if (server.isCodexPlus) emptyList() else pendingInputs(server, sessionID)
+    },
+    serverCapabilities = { server ->
+        if (server.isCodexPlus) OpenCodeServerCapabilities.empty else serverCapabilities(server)
+    },
+    integrations = { server ->
+        if (server.isCodexPlus) emptyList() else integrations(server)
+    },
+    skills = { server, directory ->
+        if (server.isCodexPlus) emptyList() else skills(server, directory)
+    },
+    agents = { server, directory ->
+        if (server.isCodexPlus) emptyList() else agents(server, directory)
+    },
+    primaryAgents = { server, directory ->
+        if (server.isCodexPlus) CodexPlusAdapter.primaryAgents(server, directory) else primaryAgents(server, directory)
+    },
+    commands = { server, directory ->
+        if (server.isCodexPlus) emptyList() else commands(server, directory)
+    },
+    findMentionPaths = { server, directory, query, limit ->
+        if (server.isCodexPlus) emptyList() else findMentionPaths(server, directory, query, limit)
+    },
+    findFiles = { server, directory, query, limit ->
+        if (server.isCodexPlus) emptyList() else findFiles(server, directory, query, limit)
+    },
+    mentionSessions = { server, search, limit ->
+        if (server.isCodexPlus) emptyList() else mentionSessions(server, search, limit)
+    },
+    offersPush = { server ->
+        if (server.isCodexPlus) false else offersPush(server)
+    },
+    mutedPushSessions = { server, deviceID ->
+        if (server.isCodexPlus) null else mutedPushSessions(server, deviceID)
+    },
+    markdownImage = { server, directory, source, fallback ->
+        // Stock image reads bypass the guarded transport, so Codex++ stops them here.
+        if (server.isCodexPlus) null else markdownImage(server, directory, source, fallback)
+    },
+)

@@ -288,7 +288,7 @@ class HapticsAuditTests {
         assertTrue("The project already chosen is a no-op", log.names.isEmpty())
         store.send(Action.DraftProjectTapped(projects[1])) { it.copy(draftProject = projects[1]) }
         store.receive(Action.AgentsRequested)
-        store.receive({ it is Action.AgentsResponse }, "agentsResponse")
+        store.receiveNoAgents()
         assertEquals(listOf("selection"), log.names)
         store.send(Action.DraftProjectTapped(projects[1]))
         assertEquals(listOf("selection"), log.names)
@@ -302,7 +302,7 @@ class HapticsAuditTests {
         assertTrue("Opening the sheet is navigation", log.names.isEmpty())
         store.send(Action.ProjectPicked(projects[1])) { it.copy(draftProject = projects[1], activePicker = null) }
         store.receive(Action.AgentsRequested)
-        store.receive({ it is Action.AgentsResponse }, "agentsResponse")
+        store.receiveNoAgents()
         assertEquals(listOf("selection"), log.names)
         store.finish()
     }
@@ -320,7 +320,7 @@ class HapticsAuditTests {
         val store = h.newSessionStore(log)
         store.send(Action.ProjectPicked(projects[1])) { it.copy(draftProject = projects[1]) }
         store.receive(Action.AgentsRequested)
-        store.receive({ it is Action.AgentsResponse }, "agentsResponse")
+        store.receiveNoAgents()
         assertTrue("A shortcut or the voice agent moving the draft isn't a press", log.names.isEmpty())
         store.finish()
     }

@@ -13,13 +13,13 @@ val appLanguages = listOf(
 android {
     namespace = "ai.opencode.app"
     defaultConfig {
-        applicationId = "ai.opencode.mobilecode"
+        applicationId = "ai.codexplus.mobile"
         // CI stamps builds so testers can tell them apart: the version code (each build installs
         // over the last), the release's version (OC_VERSION_NAME) for releases, else the short
         // commit SHA in the name.
         versionCode = providers.environmentVariable("OC_VERSION_CODE").orNull?.toIntOrNull() ?: 1
         versionName = providers.environmentVariable("OC_VERSION_NAME").orNull
-            ?: ("0.1.0" + (providers.environmentVariable("OC_VERSION_SUFFIX").orNull?.let { "-$it" } ?: ""))
+            ?: ("0.9.11-codexpp.1" + (providers.environmentVariable("OC_VERSION_SUFFIX").orNull?.let { "-$it" } ?: ""))
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // The release bundle is built unsigned; android-release.yml signs it with the Play upload key.

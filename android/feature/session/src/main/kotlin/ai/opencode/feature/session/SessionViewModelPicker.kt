@@ -7,6 +7,7 @@ import ai.opencode.core.haptics.HapticEffect
 import ai.opencode.core.motion.rememberReduceMotion
 import ai.opencode.core.store.StoreOf
 import ai.opencode.core.store.observe
+import ai.opencode.core.strings.localized
 import ai.opencode.feature.composer.modelpicker.ComposerFocusRestore
 import ai.opencode.feature.composer.modelpicker.ModelDisplayNames
 import ai.opencode.feature.composer.modelpicker.ModelListDetent
@@ -78,7 +79,16 @@ internal fun SessionFeature.State.modelPickerState(
     modelVisibility = modelVisibility,
     showsAllModels = showsAllModels,
     modelDisplayNames = displayNames[server.persistenceID] ?: ModelDisplayNames(),
+    emptyMessage = noModelsMessage,
 )
+
+/**
+ * Why a Codex++ server's catalogue is empty: its models come from a desktop thread and need full
+ * device access, so the stock "connect a provider" copy would be wrong there. Stock servers keep
+ * their own empty state.
+ */
+internal val SessionFeature.State.noModelsMessage: String?
+    get() = if (server.isCodexPlus) localized(R.string.session_codexplus_no_models) else null
 
 /** The `SessionFeature` action a picker event stands for; null when none does. */
 internal fun modelPickerAction(event: ModelPickerEvent): SessionFeature.Action? = when (event) {

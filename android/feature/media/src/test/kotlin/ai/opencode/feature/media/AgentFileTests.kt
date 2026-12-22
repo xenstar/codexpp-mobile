@@ -8,6 +8,7 @@ import ai.opencode.server.model.AgentFileReference
 import ai.opencode.server.model.OpenCodeTranscriptFile
 import ai.opencode.server.testing.WireFixture
 import ai.opencode.server.OpenCodeServer
+import ai.opencode.server.OpenCodeProtocol
 import ai.opencode.server.retry.ServerContact
 import androidx.compose.ui.unit.IntSize
 import androidx.media3.datasource.DataSpec
@@ -85,6 +86,10 @@ class AgentFileLoadingTests {
                 assertEquals("media:$hash", blob.cacheKey)
                 assertNull(MediaReferenceResolver.originalRequest(server, "../fs/read"))
                 assertNull(AgentFileLoader.original(server, reference.copy(media = reference.media!!.copy(hash = "invalid")), "/work"))
+                val codex = server.copy(protocol = OpenCodeProtocol.CodexPlus)
+                assertNull(MediaReferenceResolver.originalRequest(codex, hash))
+                assertNull(AgentFileLoader.original(codex, reference, "/work"))
+                assertNull(AgentFileLoader.original(codex, AgentFileReference("clip.mp4"), "/work"))
                 // Current media.get ignores Range. Only a real 206 can select the player’s streaming source.
                 val probe = AgentFileLoader.probe(blob.request, server)
                 assertFalse(probe.supportsRanges)

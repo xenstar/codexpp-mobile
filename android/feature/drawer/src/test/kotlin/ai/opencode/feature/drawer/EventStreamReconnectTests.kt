@@ -34,6 +34,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -327,5 +328,66 @@ class EventStreamReconnectTests {
         reroutes.emit(Unit)
         store.receive(serverConnected)
         assertEquals(2, subscriptions.get())
+    }
+
+    /**
+     * Past the short waits the backoff grows to minutes. A health check every few seconds makes the
+     * server's answer the cue instead, so a desktop that restarts is picked up in a beat.
+     */
+    @Test
+    fun aLongReconnectWaitProbesTheServerAndEndsAsSoonAsItAnswers() = runTest {
+        val clock = TestClock()
+        val subscriptions = AtomicInteger(0)
+        val probes = AtomicInteger(0)
+        val up = java.util.concurrent.atomic.AtomicBoolean(false)
+        val contact = ServerContact()
+        val state = HomeFeature.State(server, empty, loaded = false)
+            .streaming(HomeConnectionFeature.State.ConnectionStatus.disconnected)
+        val effects = effectScope()
+        val store = TestStore(state, HomeFeature(), effects) {
+            this[Clock] = clock
+            this[OpenCodeClient] = OpenCodeClient.testValue.copy(
+                events = { _ ->
+                    flow {
+                        subscriptions.incrementAndGet()
+                        throw OpenCodeClientError(message = "Outage", statusCode = 503)
+                    }
+                },
+                health = { candidate ->
+                    probes.incrementAndGet()
+                    if (!up.get()) throw OpenCodeClientError.unreachable(TransportFailure.NotSent)
+                    contact.heard(candidate.persistenceID)
+                },
+                homeSnapshot = { empty },
+                homeAttention = { _, _, _ -> emptySet() },
+            )
+            this[NetworkPathClient] = NetworkPathClient.testValue.copy(
+                serverAnswered = { id -> contact.answers(id).first() },
+            )
+        }
+        store.exhaustive = false
+        store.send(HomeFeature.Action.NetworkRerouted)
+
+        clock.advance(5.seconds)
+        assertEquals("The short waits retry on their own, unprobed", 0, probes.get())
+        repeat(600) { if (probes.get() == 0) clock.advance(100.milliseconds) }
+        assertTrue("A long wait probes the server", probes.get() > 0)
+        val failed = probes.get()
+        repeat(600) { if (probes.get() == failed) clock.advance(100.milliseconds) }
+        assertTrue("A failed probe tries again a beat later", probes.get() > failed)
+
+        // The desktop is back: the next probe ends the wait, without the rest of the backoff.
+        up.set(true)
+        val before = subscriptions.get()
+        var waited = Duration.ZERO
+        while (subscriptions.get() == before && waited < 4.seconds) {
+            clock.advance(100.milliseconds)
+            waited += 100.milliseconds
+        }
+        assertTrue("An answering probe reconnects within a beat", subscriptions.get() > before)
+        assertTrue("Without the rest of the backoff", waited <= HomeConnectionFeature.reconnectProbeInterval + 100.milliseconds)
+        store.skipReceivedActions()
+        effects.cancel()
+        store.finish()
     }
 }

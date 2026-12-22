@@ -4,6 +4,7 @@ import ai.opencode.core.dependencies.withDependencies
 import ai.opencode.core.store.TestStore
 import ai.opencode.core.testing.TestIsolationRule
 import ai.opencode.server.OpenCodeClientError
+import ai.opencode.server.OpenCodeProtocol
 import ai.opencode.server.OpenCodeServer
 import ai.opencode.server.live.MediaReferenceFetch
 import ai.opencode.server.model.OpenCodeImageAttachment
@@ -49,6 +50,29 @@ class MediaReferenceTests {
     }
 
     private fun tempDir(): File = Files.createTempDirectory("media-ref-tests-").toFile()
+
+    @Test
+    fun codexPlusSkipsStockMediaFetches() = runTest {
+        val directory = tempDir()
+        try {
+            var calls = 0
+            val client = MediaReferenceClient.live(
+                directory = directory,
+                fetch = MediaReferenceLoader.Fetch { _, _ -> calls += 1; MediaReferenceFetch.Response(200, ByteArray(1)) },
+            )
+            val server = OpenCodeServer(
+                url = "https://box.example",
+                username = "opencode",
+                password = "device-token",
+                protocol = OpenCodeProtocol.CodexPlus,
+            )
+            assertEquals(MediaReferenceLoadResult.Unavailable, client.load(server, hashA))
+            assertEquals(0, calls)
+            assertNull(MediaReferenceResolver.originalRequest(server, hashA))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
 
     @Test
     fun loaderKeepsCachedDataInMemoryOnlyAndScopes404PerServerInMemory() = runTest {

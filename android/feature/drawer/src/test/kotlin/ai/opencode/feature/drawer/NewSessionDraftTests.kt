@@ -12,6 +12,7 @@ import ai.opencode.feature.system.liveactivity.DictationActivityAttributes
 import ai.opencode.feature.voice.VoiceFeature
 import ai.opencode.core.testing.TestIsolationRule
 import ai.opencode.feature.session.DraftProjectOrder
+import ai.opencode.feature.session.ListedDirectory
 import ai.opencode.feature.session.SessionFeature
 import ai.opencode.feature.session.currentLevelScale
 import ai.opencode.feature.session.currentModelName
@@ -162,7 +163,11 @@ class NewSessionDraftTests {
                     )
                 }
             }
-            store.receive(HomeFeature.Action.detail(SessionFeature.Action.AgentsResponse(Result.success(emptyList()))))
+            store.receive(HomeFeature.Action.detail(SessionFeature.Action.AgentsResponse(Result.success(emptyList())))) {
+                it.detail { d ->
+                    d.copy(agentSelection = d.agentSelection.copy(answeredDirectory = ListedDirectory(d.effectiveDirectory)))
+                }
+            }
             assertEquals(ModelDisplayNames(listOf(model)), store.state.sessionDetail?.modelDisplayNamesByServer?.value?.get(server.persistenceID))
             assertEquals("Cirrus 4", store.state.sessionDetail?.currentModelName)
             assertNotNull(store.state.sessionDetail?.currentLevelScale)

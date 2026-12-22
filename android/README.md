@@ -1,4 +1,4 @@
-# OpenCode for Android
+# OpenCode for Android (Codex++ Android fork)
 
 The OpenCode app for Android, in Kotlin with Jetpack Compose and Material 3
 Expressive. The iOS app is the spec: same features, flows, copy and server contract, with
@@ -7,9 +7,8 @@ iOS is tracked file by file in [docs/parity](docs/parity/README.md).
 
 ## Contributing
 
-We don't accept pull requests from outside contributors. Open an
-[issue](https://github.com/anomalyco/opencode-mobile/issues) instead: our agent triages every
-issue automatically and the team picks up the work.
+This community fork welcomes issues and pull requests. See the repository-root
+[README](../README.md) for the beta scope, privacy rules, build commands, and contribution guidance.
 
 ## Try it on Android
 

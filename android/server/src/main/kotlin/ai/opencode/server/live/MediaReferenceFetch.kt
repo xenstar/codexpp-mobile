@@ -33,6 +33,12 @@ object MediaReferenceFetch {
 
     /** Throws [OpenCodeClientError]. */
     suspend fun live(server: OpenCodeServer, hash: String): Response {
+        if (server.isCodexPlus) {
+            throw OpenCodeClientError(
+                message = "This feature is not supported by the Codex++ desktop app yet.",
+                isUnsupported = true,
+            )
+        }
         val path = "/api/experimental/media/$hash"
         val url = dependency(ServerLinkClient).resolve(server).endpoint(path) ?: throw OpenCodeClientError(localized(R.string.server_error_invalid_url))
         val contact = server.persistenceID

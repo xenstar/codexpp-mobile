@@ -11,6 +11,7 @@ import ai.opencode.core.store.Reduced
 import ai.opencode.core.store.Reducer
 import ai.opencode.core.store.cancellable
 import ai.opencode.feature.session.ServerFlowTunables
+import ai.opencode.feature.system.notifications.SessionNotificationsClient
 import ai.opencode.server.ConnectionRoute
 import ai.opencode.server.EventStreamOverflow
 import ai.opencode.server.LocalNetworkPermission
@@ -22,12 +23,17 @@ import ai.opencode.server.ServerLinkClient
 import ai.opencode.server.ServerLinkReset
 import ai.opencode.server.retry.NetworkPathClient
 import ai.opencode.server.retry.NetworkRetry
+import ai.opencode.server.retry.RetryPause
 import ai.opencode.server.retry.RetryPolicy
 import ai.opencode.server.retry.RetrySchedule
 import ai.opencode.server.retry.RetryVerdict
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.time.Duration as JavaDuration
 import java.time.Instant
 import java.util.UUID
@@ -45,6 +51,10 @@ import kotlin.time.Duration.Companion.seconds
  * an authoritative snapshot settles, so both sides name the same effects.
  */
 class HomeConnectionFeature : Reducer<HomeConnectionFeature.State, HomeConnectionFeature.Action> {
+    /** Approval baselines and deduplication survive stream reconnects and reroute effects. */
+    private val notificationMemory =
+        java.util.concurrent.ConcurrentHashMap<String, CodexPlusNotificationEvents.Memory>()
+
     data class State(
         val server: OpenCodeServer,
         val connectionStatus: ConnectionStatus = ConnectionStatus.connected,
@@ -197,13 +207,15 @@ class HomeConnectionFeature : Reducer<HomeConnectionFeature.State, HomeConnectio
 
         is Action.EventStreamFailed -> {
             if (state.isEventStreamLive) PerfTimeline.streamLost()
-            goOffline(
+            val offline = goOffline(
                 state.copy(
                     connectionErrorMessage = action.error.message,
-                    credentialsRejected = action.error.statusCode == HomeFeature.credentialsRejectedStatus,
+                    credentialsRejected = action.error.statusCode == HomeFeature.credentialsRejectedStatus ||
+                        (state.server.isCodexPlus && action.error.statusCode == 403),
                     isEventStreamLive = false,
                 ),
             )
+            Reduced(offline.state, Effect.merge(offline.effect, Effect.cancel(HomeFeature.CancelID.Events)))
         }
 
         Action.ConnectionLost -> {
@@ -403,10 +415,13 @@ class HomeConnectionFeature : Reducer<HomeConnectionFeature.State, HomeConnectio
      * behind. A 401 stops it for good.
      */
     fun eventStream(server: OpenCodeServer): Effect<Action> {
-        val events = dependency(OpenCodeClient).events
+        val client = dependency(OpenCodeClient)
+        val events = client.events
+        val notifications = dependency(SessionNotificationsClient)
         val networkPath = dependency(NetworkPathClient)
         val link = dependency(ServerLinkClient)
         val clock = dependency(Clock)
+        val approvalMemory = notificationMemory.computeIfAbsent(server.persistenceID) { CodexPlusNotificationEvents.Memory() }
         return Effect.run<Action> { send ->
             val schedule = RetrySchedule(RetryPolicy.stream, clock, networkPath.retryEnvironment)
             val overflowSchedule = RetrySchedule(RetryPolicy.streamOverflow, clock, networkPath.retryEnvironment)
@@ -428,7 +443,7 @@ class HomeConnectionFeature : Reducer<HomeConnectionFeature.State, HomeConnectio
                         target = link.probe(server)
                     } catch (error: OpenCodeClientError) {
                         if (!currentCoroutineContext().isActive) return@run
-                        if (error.statusCode == 401) {
+                        if (error.statusCode == 401 || (server.isCodexPlus && error.statusCode == 403)) {
                             log.error("Stopped: the server rejected the credentials")
                             send(Action.EventStreamFailed(error))
                             return@run
@@ -440,17 +455,35 @@ class HomeConnectionFeature : Reducer<HomeConnectionFeature.State, HomeConnectio
                 if (!raceFailed) {
                     val opened = clock.now()
                     val candidate = target
+                    val localNotifications = CodexPlusNotificationEvents(candidate, client, notifications, approvalMemory)
                     try {
                         NetworkRetry.streamOperationID.withValue(operationID) {
-                            events(candidate).collect { event ->
-                                if (event == OpenCodeServerEvent.Connected) {
-                                    connected = true
-                                    schedule.reset()
-                                    link.adopt(candidate)
-                                    log.info { "Connected over ${ConnectionRoute.of(candidate.url).rawValue}" }
-                                    send(Action.ServerConnected(candidate))
-                                } else {
-                                    send(Action.ServerEvent(event))
+                            coroutineScope {
+                                var enableListener: Job? = null
+                                try {
+                                    events(candidate).collect { event ->
+                                        if (event == OpenCodeServerEvent.Connected && candidate.isCodexPlus && enableListener == null) {
+                                            // Subscribe before the baseline so a save during it can still refresh.
+                                            enableListener = launch(start = CoroutineStart.UNDISPATCHED) {
+                                                val key = candidate.persistenceID
+                                                notifications.codexNotificationsEnabled.collect { enabledServer ->
+                                                    if (enabledServer == key) localNotifications.notificationsEnabled()
+                                                }
+                                            }
+                                        }
+                                        localNotifications.accept(event)
+                                        if (event == OpenCodeServerEvent.Connected) {
+                                            connected = true
+                                            schedule.reset()
+                                            link.adopt(candidate)
+                                            log.info { "Connected over ${ConnectionRoute.of(candidate.url).rawValue}" }
+                                            send(Action.ServerConnected(candidate))
+                                        } else {
+                                            send(Action.ServerEvent(event))
+                                        }
+                                    }
+                                } finally {
+                                    enableListener?.cancel()
                                 }
                             }
                         }
@@ -467,7 +500,8 @@ class HomeConnectionFeature : Reducer<HomeConnectionFeature.State, HomeConnectio
                         } else {
                             log.notice { "Stream $outcome: ${logDescription(error)}" }
                         }
-                        if (error is OpenCodeClientError && error.statusCode == 401) {
+                        if (error is OpenCodeClientError &&
+                            (error.statusCode == 401 || (server.isCodexPlus && error.statusCode == 403))) {
                             log.error("Stopped: the server rejected the credentials")
                             send(Action.EventStreamFailed(error))
                             return@run
@@ -495,10 +529,26 @@ class HomeConnectionFeature : Reducer<HomeConnectionFeature.State, HomeConnectio
                 }
                 races = server.candidateURLs.size > 1
                 val pause = schedule.next(RetryVerdict.Transient(retryAfter = null)) ?: return@run
-                log.notice { "Reconnecting: ${pause.kind.logSummary}, sooner if the route changes or the server answers" }
+                val wait = pause.kind
+                // Once the waits grow long, ask the server directly: its answer is the same cue a
+                // REST reply gives, so a restarted desktop is picked up in a beat, not a backoff.
+                val probing = wait is RetryPause.Kind.Sleep && wait.delay >= reconnectProbeAfter
+                log.notice {
+                    "Reconnecting: ${wait.logSummary}" +
+                        if (probing) ", probing every ${reconnectProbeInterval.logSummary}" else
+                            ", sooner if the route changes or the server answers"
+                }
                 val cued = AtomicBoolean(false)
                 val resumed = pause.run(wake = {
-                    networkPath.nextReconnectCue(server.persistenceID)
+                    coroutineScope {
+                        val probe = if (probing) launch { reconnectProbe(server, client, link, clock, log) } else null
+                        try {
+                            networkPath.nextReconnectCue(server.persistenceID)
+                        } finally {
+                            // The wait is over (or cancelled): a probe still out is of no use.
+                            probe?.cancel()
+                        }
+                    }
                     if (currentCoroutineContext().isActive) cued.set(true)
                 })
                 if (!resumed) return@run
@@ -507,6 +557,37 @@ class HomeConnectionFeature : Reducer<HomeConnectionFeature.State, HomeConnectio
                 if (cued.get() || pause.kind.waitsForNetwork) schedule.reset()
             }
         }.cancellable(HomeFeature.CancelID.Events, cancelInFlight = true)
+    }
+
+    /**
+     * While a long reconnect wait is under way (the app is in front: a lost stream in the background
+     * cancels the loop) asks the server's cheapest question every [reconnectProbeInterval], one at a
+     * time. Any answer reaches `ServerContact` and ends the wait through the reconnect cue, so the
+     * rest of the backoff is never waited out once the desktop is back. A failure says nothing and
+     * costs nothing but the beat; the request carries its own short probe timeout.
+     */
+    private suspend fun reconnectProbe(
+        server: OpenCodeServer,
+        client: OpenCodeClient,
+        link: ServerLinkClient,
+        clock: Clock,
+        log: AppLog,
+    ) {
+        while (currentCoroutineContext().isActive) {
+            clock.sleep(reconnectProbeInterval)
+            try {
+                val candidate = link.resolve(server)
+                NetworkRetry.policy.withValue(RetryPolicy.once) { client.health(candidate) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // A probe says nothing about the connection and must not take the stream down.
+                continue
+            }
+            log.notice { "The server answered a probe; reconnecting now" }
+            // The answer is the cue: the wait is over and this loop is cancelled with it.
+            return
+        }
     }
 
     /** Ends last-known running state at its deadline. */
@@ -523,6 +604,12 @@ class HomeConnectionFeature : Reducer<HomeConnectionFeature.State, HomeConnectio
     companion object {
         /** How long a connection keeps up before its overflow restarts the overflow backoff from its first, shortest wait. */
         val overflowQuietStretch: Duration = 30.seconds
+
+        /** A reconnect wait this long is probed rather than waited out. */
+        val reconnectProbeAfter: Duration = 4.seconds
+
+        /** How often a long reconnect wait asks the server whether it is back. */
+        val reconnectProbeInterval: Duration = 3.seconds
 
         /** A stream silent this long has missed its heartbeats (every 15 s). */
         val foregroundSilence: Duration = 20.seconds

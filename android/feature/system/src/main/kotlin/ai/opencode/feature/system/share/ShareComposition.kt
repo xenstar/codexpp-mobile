@@ -98,6 +98,7 @@ object ShareComposition {
         ShareSendFailure.Unreachable -> Problem(localized(R.string.system_share_problem_unreachable, serverName), canRetry = true)
         ShareSendFailure.TooLarge -> Problem(localized(R.string.system_share_problem_too_large), canRetry = false)
         ShareSendFailure.UploadsUnsupported -> Problem(localized(R.string.system_share_problem_uploads_unsupported, serverName), canRetry = false)
+        ShareSendFailure.Unsupported -> Problem(localized(R.string.system_share_problem_send, serverName), canRetry = false)
         is ShareSendFailure.Rejected ->
             if (failure.status == 401) Problem(localized(R.string.system_share_problem_sign_in, serverName), canRetry = false)
             else Problem(localized(R.string.system_share_problem_send, serverName), canRetry = true)

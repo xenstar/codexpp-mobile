@@ -10,6 +10,7 @@ import ai.opencode.feature.system.SessionDirectory
 import ai.opencode.feature.system.SystemAction
 import ai.opencode.feature.system.intents.SystemQuickAction
 import ai.opencode.server.OpenCodeServer
+import ai.opencode.server.OpenCodeProtocol
 import ai.opencode.server.ServerID
 import android.content.Intent
 import androidx.core.content.pm.ShortcutInfoCompat
@@ -424,7 +425,23 @@ class ShareCompositionTests {
         assertEquals(ShareComposition.Problem("Couldn’t reach Studio", canRetry = true), ShareComposition.problem(ShareSendFailure.Unreachable, serverName = "Studio"))
         assertFalse(ShareComposition.problem(ShareSendFailure.Rejected(401), serverName = "Studio").canRetry)
         assertFalse(ShareComposition.problem(ShareSendFailure.TooLarge, serverName = "Studio").canRetry)
+        assertFalse(ShareComposition.problem(ShareSendFailure.Unsupported, serverName = "Studio").canRetry)
         assertEquals("Open OpenCode once to send from here", ShareComposition.problem(null, serverName = "Studio").message)
+    }
+
+    @Test
+    fun codexPlusShareFailsBeforeAnyStockRequest() = runBlocking {
+        val codex = server.copy(protocol = OpenCodeProtocol.CodexPlus)
+        val failure = runCatching {
+            ShareSender(codex, transport = { _, _ -> throw AssertionError("Codex++ share touched the transport") }).send(
+                ShareSendRequest(
+                    target = ShareSendRequest.Target.Session("thread-1", "/work/app"),
+                    messageID = ShareSendRequest.newMessageID(),
+                    text = "Hello",
+                ),
+            )
+        }.exceptionOrNull()
+        assertEquals(ShareSendFailure.Unsupported, failure)
     }
 
     @Test

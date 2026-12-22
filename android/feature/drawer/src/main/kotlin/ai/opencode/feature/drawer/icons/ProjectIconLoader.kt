@@ -350,6 +350,8 @@ class ProjectIconLoader(
                 resolvedURL = url
                 isServerRoute = server.matchesOrigin(url)
             }
+            // Codex++ has no stock project-icon route. External images still load cookie-free.
+            if (isServerRoute && server.isCodexPlus) return null
 
             val builder = Request.Builder()
                 .url(resolvedURL)

@@ -55,6 +55,7 @@ import ai.opencode.server.OpenCodeClient
 import ai.opencode.server.ServerLinkClient
 import ai.opencode.server.OpenCodeClientError
 import ai.opencode.server.OpenCodePairingLink
+import ai.opencode.server.OpenCodeProtocol
 import ai.opencode.server.OpenCodeServer
 import ai.opencode.server.ServerSharedKeys
 import ai.opencode.server.friendlyName
@@ -128,6 +129,16 @@ class AppFeature : Reducer<AppFeature.State, AppFeature.Action> {
         val alternateURLs: List<String> = emptyList(),
         /** The pairing code's own addresses, preferred over the others (`OpenCodeServer.preferredURLs`). */
         val preferredURLs: List<String> = emptyList(),
+        /**
+         * Which protocol the target speaks. Loaded from the server being connected and never typed
+         * into the form, so a redeemed Codex++ pairing keeps its protocol, pin and role through
+         * `load`, `connect` and `remember`.
+         */
+        val protocol: OpenCodeProtocol = OpenCodeProtocol.OpenCode,
+        /** SHA-256 pin of a Codex++ LAN certificate, from its pairing link. */
+        val certificateFingerprint: String? = null,
+        /** The role the Codex++ desktop granted this device (`view`, `message` or `full`). */
+        val codexPlusRole: String? = null,
         val isScanningPairingCode: Boolean = false,
         val pendingPairing: PendingPairing? = null,
         val ignoredPendingPairingCount: Int = 0,
@@ -192,6 +203,9 @@ class AppFeature : Reducer<AppFeature.State, AppFeature.Action> {
                         if (headerName.isEmpty()) null else OpenCodeServer.Header(headerName, header.value.trim())
                     },
                     preferredURLs = preferredURLs,
+                    protocol = protocol,
+                    certificateFingerprint = certificateFingerprint,
+                    codexPlusRole = codexPlusRole,
                 )
             }
 
@@ -266,6 +280,9 @@ class AppFeature : Reducer<AppFeature.State, AppFeature.Action> {
             preferredURLs = server.preferredURLs,
             serverName = server.name ?: "",
             headers = server.headers,
+            protocol = server.protocol,
+            certificateFingerprint = server.certificateFingerprint,
+            codexPlusRole = server.codexPlusRole,
         )
 
         /** Generated only when copying: captured safe context, never form credentials. */

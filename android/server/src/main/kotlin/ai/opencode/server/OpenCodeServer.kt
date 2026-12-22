@@ -13,7 +13,15 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URI
+import java.security.MessageDigest
 import java.util.Base64
+
+/** Which remote-control protocol this saved server speaks. */
+@Serializable
+enum class OpenCodeProtocol {
+    OpenCode,
+    CodexPlus,
+}
 
 /**
  * A saved server: where it is, and how to authorize.
@@ -44,7 +52,28 @@ data class OpenCodeServer(
      * before this was kept: every address is equal, as before.
      */
     val preferredURLs: List<String> = emptyList(),
+    /** The protocol is explicit so an existing OpenCode server never receives Codex++ credentials or routes. */
+    val protocol: OpenCodeProtocol = OpenCodeProtocol.OpenCode,
+    /** SHA-256 of the self-signed Codex++ LAN certificate, copied from its one-time pairing link. */
+    val certificateFingerprint: String? = null,
+    /** Role returned when this Android device was paired (`view`, `message`, or `full`). */
+    val codexPlusRole: String? = null,
 ) {
+    /** Diagnostics may include a server; never let their string form carry credentials. */
+    override fun toString(): String = buildString {
+        append("OpenCodeServer(url=").append(url)
+        append(", username=").append(username)
+        append(", password=<redacted>")
+        append(", alternateURLs=").append(alternateURLs)
+        append(", name=").append(name)
+        append(", headers=").append(headers.size).append(" redacted")
+        append(", preferredURLs=").append(preferredURLs)
+        append(", protocol=").append(protocol)
+        append(", certificateFingerprint=").append(certificateFingerprint)
+        append(", codexPlusRole=").append(codexPlusRole)
+        append(')')
+    }
+
     @Serializable
     data class Header(val name: String, val value: String) {
         /** An HTTP field name: one or more token characters (RFC 9110 §5.6.2). */
@@ -62,11 +91,22 @@ data class OpenCodeServer(
     /** The address currently in use. Saved entries are deduplicated by [persistenceID]. */
     val id: String get() = url
 
-    /** Stable across whichever LAN/tailnet address won the latest connection. */
-    val persistenceID: String get() = (listOf(username) + candidateURLs.sorted()).joinToString("|")
+    /**
+     * Stable across whichever LAN/tailnet address won the latest connection.
+     *
+     * Stock IDs are unchanged. A Codex++ server also includes its protocol and a digest of its
+     * certificate pin (never the role), so it cannot alias a stock entry at the same address.
+     */
+    val persistenceID: String
+        get() {
+            val base = (listOf(username) + candidateURLs.sorted()).joinToString("|")
+            if (protocol != OpenCodeProtocol.CodexPlus) return base
+            return "$base|codexplus|${codexPlusPinID()}"
+        }
 
     /** The same server under a changed address set or username still replaces its old entry. */
-    fun supersedes(saved: OpenCodeServer): Boolean = saved.persistenceID == persistenceID || saved.url == url
+    fun supersedes(saved: OpenCodeServer): Boolean =
+        saved.persistenceID == persistenceID || (saved.url == url && saved.protocol == protocol)
 
     /** Every address to try, primary first, deduplicated. */
     val candidateURLs: List<String> get() = (listOf(url) + alternateURLs).distinct()
@@ -141,7 +181,11 @@ data class OpenCodeServer(
             // OkHttp refuses control and non-ASCII characters that URLSession would send; skip those.
             try { request.header(header.name, header.value) } catch (_: IllegalArgumentException) {}
         }
-        basicAuthorization?.let { request.header("Authorization", it) }
+        if (protocol == OpenCodeProtocol.CodexPlus) {
+            if (password.isNotEmpty()) request.header("Authorization", "Bearer $password")
+        } else {
+            basicAuthorization?.let { request.header("Authorization", it) }
+        }
         return request
     }
 
@@ -184,10 +228,32 @@ data class OpenCodeServer(
     /** No saved entry is this server or shares one of its addresses: pairing it adds a computer. */
     fun isNewComputer(saved: List<OpenCodeServer>): Boolean {
         val addresses = candidateURLs.toSet()
-        return saved.none { supersedes(it) || it.candidateURLs.any(addresses::contains) }
+        return saved.none { supersedes(it) || (it.protocol == protocol && it.candidateURLs.any(addresses::contains)) }
+    }
+
+    private fun codexPlusPinID(): String {
+        val normalized = certificateFingerprint?.trimmedWhitespace()?.replace(":", "")?.lowercase()
+        if (normalized == null || normalized.length != 64 || normalized.any { c -> c !in '0'..'9' && c !in 'a'..'f' }) {
+            return "unpinned"
+        }
+        return MessageDigest.getInstance("SHA-256")
+            .digest(normalized.toByteArray())
+            .take(8)
+            .joinToString("") { "%02x".format(it) }
     }
 
     val isSecure: Boolean get() = url.lowercase().startsWith("https")
+
+    val isCodexPlus: Boolean get() = protocol == OpenCodeProtocol.CodexPlus
+
+    /** Mechanism-independent capability check for operations Codex++ gates by role. */
+    fun codexPlusAllows(required: String): Boolean {
+        if (!isCodexPlus) return true
+        val order = listOf("view", "message", "full")
+        val have = order.indexOf(codexPlusRole?.lowercase()).let { if (it < 0) 0 else it }
+        val need = order.indexOf(required.lowercase()).let { if (it < 0) 0 else it }
+        return have >= need
+    }
 
     /** Paired via a V2 `opencode pair` link: the password is a signed session token (`<expiry>.<signature>`). */
     val usesPairingToken: Boolean get() = PAIRING_TOKEN.matches(password)

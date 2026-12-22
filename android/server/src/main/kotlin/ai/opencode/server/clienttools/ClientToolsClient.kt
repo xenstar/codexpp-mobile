@@ -300,12 +300,16 @@ class ClientToolsClient(
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             ClientToolsClient(
                 connect = { target ->
+                    if (target.server.isCodexPlus) {
+                        emptyFlow()
+                    } else {
                     // To whichever of the server's addresses answers now (waiting for a race in
                     // flight, or running one when none has answered yet).
                     val link = dependency(ServerLinkClient)
                     flow {
                         val routed = ClientToolsTarget(link.route(target.server), target.directory, target.tools)
                         emitAll(ClientMcpSocket.connect(routed, client, sockets, scope))
+                    }
                     }
                 },
                 reply = { call, result ->

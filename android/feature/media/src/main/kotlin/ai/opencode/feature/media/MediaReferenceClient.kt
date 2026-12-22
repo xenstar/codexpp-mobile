@@ -201,6 +201,7 @@ class MediaReferenceLoader(
     }
 
     suspend fun load(server: OpenCodeServer, rawHash: String): MediaReferenceLoadResult {
+        if (server.isCodexPlus) return MediaReferenceLoadResult.Unavailable
         val hash = rawHash.lowercase()
         val prefix = shortHash(hash)
         if (!OpenCodeMediaReference.isValidHash(hash)) {
@@ -521,6 +522,7 @@ object CachedImage {
 object MediaReferenceResolver {
     /** Authenticated original for a range probe, playback, or export; never a workspace read. */
     fun originalRequest(server: OpenCodeServer, hash: String): Request? {
+        if (server.isCodexPlus) return null
         if (!OpenCodeMediaReference.isValidHash(hash)) return null
         val url = server.endpoint("/api/experimental/media/$hash") ?: return null
         return server.authorize(Request.Builder().url(url).header("Accept", "*/*")).build()

@@ -44,7 +44,7 @@ fun ModelListEmptyState(
             symbol = SFSymbol.Cpu,
             title = stringResource(R.string.composer_model_empty_title),
             modifier = Modifier.fillMaxSize(),
-            description = stringResource(R.string.composer_model_empty_message),
+            description = state.emptyMessage ?: stringResource(R.string.composer_model_empty_message),
         )
     }
 }

@@ -228,6 +228,12 @@ internal suspend fun perform(
     isConnectionProbe: Boolean = false,
     server: OpenCodeServer,
 ): MeasuredResponse {
+    if (server.isCodexPlus) {
+        throw OpenCodeClientError(
+            message = "This feature is not supported by the Codex++ desktop app yet.",
+            isUnsupported = true,
+        )
+    }
     val url = server.endpoint(path, query) ?: throw OpenCodeClientError(localized(R.string.server_error_invalid_url))
     val contact = server.persistenceID
     val idempotency = idempotency ?: RequestIdempotency.forMethod(method)

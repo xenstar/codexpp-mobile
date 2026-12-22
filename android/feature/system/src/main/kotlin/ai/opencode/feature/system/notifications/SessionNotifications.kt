@@ -23,6 +23,8 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -118,8 +120,7 @@ class SessionNotificationsClient(
     val isAvailable: Boolean,
     /** This phone's choice for a server (by persistence ID). */
     val setting: (String) -> PushSetting = { PushSetting() },
-    /** Saves the choice and tells the server. False when the server couldn't be told; the choice is then unchanged. */
-    val setSetting: suspend (OpenCodeServer, PushSetting) -> Boolean = { _, _ -> true },
+    setSetting: suspend (OpenCodeServer, PushSetting) -> Boolean = { _, _ -> true },
     /** Registers this phone with a server it's connected to, when notifications are on and allowed. */
     val register: suspend (OpenCodeServer) -> Unit = {},
     /** Whether the server sends notifications at all; null when it couldn't be asked. */
@@ -130,11 +131,35 @@ class SessionNotificationsClient(
     val forget: suspend (String) -> Unit = {},
     /** Tells notifications which session is on screen so its own don't show. */
     val setVisibleSession: (shown: Boolean, sessionID: String?) -> Unit = { _, _ -> },
+    val availableForServer: (OpenCodeServer) -> Boolean = { isAvailable },
+    val settingForServer: (OpenCodeServer) -> PushSetting = { setting(it.persistenceID) },
+    val localEvent: suspend (OpenCodeServer, String, Boolean) -> Unit = { _, _, _ -> },
 ) {
+    private val codexSettingWrites = Mutex()
+    private val enabledServers = MutableSharedFlow<String>(extraBufferCapacity = 1)
+
+    /** Persistence IDs enabled by a successful save while a stream is listening. */
+    val codexNotificationsEnabled = enabledServers.asSharedFlow()
+
+    /** Saves the choice and tells the server. False when the server couldn't be told; the choice is then unchanged. */
+    val setSetting: suspend (OpenCodeServer, PushSetting) -> Boolean = save@{ server, wanted ->
+        if (!server.isCodexPlus) return@save setSetting(server, wanted)
+        val (saved, enabled) = codexSettingWrites.withLock {
+            val enabling = wanted.isOn && !settingForServer(server).isOn
+            val success = setSetting(server, wanted)
+            success to (success && enabling)
+        }
+        if (enabled) enabledServers.emit(server.persistenceID)
+        saved
+    }
+
     companion object Key : DependencyKey<SessionNotificationsClient> {
         override val liveValue: SessionNotificationsClient by lazy {
             SessionNotificationsClient(
                 isAvailable = SessionNotifications.isAvailable,
+                availableForServer = { it.isCodexPlus || SessionNotifications.isAvailable },
+                settingForServer = { SessionNotifications.shared.setting(it) },
+                localEvent = { server, id, approval -> CodexPlusLocalNotifications.post(server, id, approval) },
                 setting = { SessionNotifications.shared.setting(it) },
                 setSetting = { server, setting -> SessionNotifications.shared.setSetting(server, setting) },
                 register = { SessionNotifications.shared.register(it) },
@@ -265,11 +290,14 @@ class SessionNotifications internal constructor(private val tokens: PushTokenPro
 
     fun setting(serverKey: String): PushSetting = saved.value.settings[serverKey] ?: PushSetting()
 
+    fun setting(server: OpenCodeServer): PushSetting = saved.value.settings[server.persistenceID]
+        ?: PushSetting(isOn = !server.isCodexPlus)
+
     /** Tells [server] the choice, then saves it; off removes this phone from it. False when the server couldn't be told. */
     suspend fun setSetting(server: OpenCodeServer, setting: PushSetting): Boolean {
         val key = server.persistenceID
         return registering.withLock {
-            val told = tell(server, key, setting, force = true)
+            val told = server.isCodexPlus || tell(server, key, setting, force = true)
             if (told) saved.update { it.copy(settings = it.settings + (key to setting)) }
             told
         }
@@ -280,6 +308,7 @@ class SessionNotifications internal constructor(private val tokens: PushTokenPro
      * A server already told the same thing is asked again a day later.
      */
     suspend fun register(server: OpenCodeServer) {
+        if (server.isCodexPlus) return
         val key = server.persistenceID
         registering.withLock {
             val setting = setting(key)
@@ -355,7 +384,7 @@ class SessionNotifications internal constructor(private val tokens: PushTokenPro
     }
 
     suspend fun isOffered(server: OpenCodeServer): Boolean? =
-        runCatching { client.offersPush(server) }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+        if (server.isCodexPlus) true else runCatching { client.offersPush(server) }.onFailure { if (it is CancellationException) throw it }.getOrNull()
 
     /** Forgets a removed server's ref, callback, choice and notification key, and removes its notifications. */
     suspend fun forget(serverKey: String) {

@@ -39,7 +39,7 @@ class HomeNotificationsFeature : Reducer<HomeNotificationsFeature.State, HomeNot
         val status = state.status
         return when (action) {
             Action.SettingsRequested -> {
-                if (!dependency(SessionNotificationsClient).isAvailable) return Reduced(state)
+                if (!dependency(SessionNotificationsClient).availableForServer(state.server)) return Reduced(state)
                 load(state, asks = false)
             }
 
@@ -82,12 +82,12 @@ class HomeNotificationsFeature : Reducer<HomeNotificationsFeature.State, HomeNot
     private fun load(state: State, asks: Boolean): Reduced<State, Action> {
         val sessionNotifications = dependency(SessionNotificationsClient)
         val notificationPermission = dependency(NotificationPermissionClient)
-        val serverKey = state.server.persistenceID
+        val server = state.server
         return Reduced(
             state,
             Effect.run { send ->
                 val permission = if (asks) notificationPermission.request() else notificationPermission.status()
-                send(Action.Loaded(permission, sessionNotifications.setting(serverKey)))
+                send(Action.Loaded(permission, sessionNotifications.settingForServer(server)))
             },
         )
     }

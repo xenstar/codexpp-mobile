@@ -23,6 +23,7 @@ import ai.opencode.feature.drawer.HomeFeatureTestSupport.receiveDetail
 import ai.opencode.feature.drawer.HomeFeatureTestSupport.settle
 import ai.opencode.feature.drawer.HomeFeatureTestSupport.snapshot
 import ai.opencode.feature.session.SessionFeature
+import ai.opencode.feature.session.RefreshReason
 import ai.opencode.feature.session.dictationHold
 import ai.opencode.feature.session.isDictating
 import ai.opencode.feature.session.isDraft
@@ -33,6 +34,7 @@ import ai.opencode.server.CachedHomeSnapshot
 import ai.opencode.server.OpenCodeClient
 import ai.opencode.server.OpenCodeClientError
 import ai.opencode.server.OpenCodeServer
+import ai.opencode.server.OpenCodeProtocol
 import ai.opencode.server.OpenCodeServerEvent
 import ai.opencode.server.ServerSharedKeys
 import ai.opencode.server.model.OpenCodeModelCatalog
@@ -63,6 +65,72 @@ class HomeFeatureTestsNavigation {
     @get:Rule val isolation = TestIsolationRule()
 
     private val testServer = OpenCodeServer(url = "http://127.0.0.1:9", username = "opencode", password = "pw")
+
+    @Test
+    fun rejectedSelectedTranscriptStopsCodexConnection() = homeTest { h ->
+        for (status in listOf(401, 403)) {
+            val server = testServer.copy(protocol = OpenCodeProtocol.CodexPlus)
+            val session = testSession()
+            val state = h.state {
+                val base = HomeFeature.State(server, snapshot(listOf(session)))
+                base.copy(detailGeneration = 2,
+                    sessionDetail = SessionFeature.State.session(server, session, navigationID = 2),
+                    selectedTranscriptFetch = HomeFeature.SelectedTranscriptFetch(session.id, 2))
+            }
+            val store = h.store(state)
+            store.exhaustive = false
+            val error = OpenCodeClientError("Denied", statusCode = status)
+            store.send(Action.SelectedTranscriptResponse(session.id, Result.failure(error)))
+            store.receive(Action.EventStreamFailed(error))
+            assertTrue(store.state.credentialsRejected)
+            assertEquals(HomeConnectionFeature.State.ConnectionStatus.disconnected, store.state.connectionStatus)
+            h.skipInFlightEffects()
+        }
+    }
+
+    @Test
+    fun currentRejectedRefreshStopsCodexConnection() = homeTest { h ->
+        val server = testServer.copy(protocol = OpenCodeProtocol.CodexPlus)
+        val session = testSession()
+        val state = h.state {
+            val base = HomeFeature.State(server, snapshot(listOf(session)))
+            base.copy(sessionDetail = SessionFeature.State.session(server, session, navigationID = 2)
+                .copy(refresh = SessionFeature.State.Refresh(7, RefreshReason.Open)))
+        }
+        val store = h.store(state)
+        store.exhaustive = false
+        val error = OpenCodeClientError("Denied", statusCode = 401)
+        store.send(detail(SessionFeature.Action.RefreshResponse(session.id, 6, Result.failure(error))))
+        assertFalse(store.state.credentialsRejected)
+        store.send(detail(SessionFeature.Action.RefreshResponse(session.id, 7, Result.failure(error))))
+        store.receive(Action.EventStreamFailed(error))
+        assertTrue(store.state.credentialsRejected)
+        h.skipInFlightEffects()
+    }
+
+    @Test
+    fun rejectedSnapshotStopsCodexConnectionWithoutRetry() = homeTest { h ->
+        val server = testServer.copy(protocol = OpenCodeProtocol.CodexPlus)
+        val clock = TestClock()
+        val error = OpenCodeClientError("Denied", statusCode = 403)
+        var reads = 0
+        val state = h.state { HomeFeature.State(server, snapshot(emptyList())) }
+        val store = h.store(state) {
+            this[Clock] = clock
+            this[OpenCodeClient] = OpenCodeClient.testValue.copy(homeSnapshot = {
+                reads++
+                throw error
+            })
+        }
+        store.exhaustive = false
+        store.send(Action.SnapshotRetryRequested)
+        clock.advance(250.milliseconds)
+        store.receive(Action.EventStreamFailed(error))
+        assertTrue(store.state.credentialsRejected)
+        clock.advance(120.seconds)
+        assertEquals(1, reads)
+        h.skipInFlightEffects()
+    }
 
     private fun testSession(
         id: String = "ses_1",

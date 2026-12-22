@@ -19,7 +19,6 @@ import ai.opencode.server.model.OpenCodeSession
 import ai.opencode.server.model.PromptContext
 import ai.opencode.server.retry.NetworkPathClient
 import ai.opencode.server.retry.NetworkRetry
-import ai.opencode.server.retry.RequestIdempotency
 import ai.opencode.server.retry.RetryPolicy
 import ai.opencode.server.retry.RetrySchedule
 import ai.opencode.server.retry.RetrySignals
@@ -94,6 +93,10 @@ internal fun SessionFeature.Companion.deliveryJob(
         val sendID = handle.current().messageID
         val started = TimeSource.Monotonic.markNow()
         var attempts = 0
+        // Stock OpenCode admits a prompt once per client message ID. A text-only server
+        // (Codex++) cannot, so a failure that may have reached it is never retried here;
+        // its adapter confirms by reading the thread, or the send waits for the reader.
+        val promptIdempotency = openCodeClient.promptSendIdempotency(server)
         // Watched for the job's life, so one that comes mid-attempt counts.
         val signals = RetrySignals(networkPath, server.persistenceID, currentCoroutineContext())
         try {
@@ -125,7 +128,7 @@ internal fun SessionFeature.Companion.deliveryJob(
                     log.notice { "$sendID attempt $attempts failed after Stop: ${error.logSummary}" }
                     return false
                 }
-                val verdict = error.retryVerdict(RequestIdempotency.Idempotent)
+                val verdict = error.retryVerdict(promptIdempotency)
                 val isConnectionFailure = error.transport != null
                 while (true) {
                     if (epoch(signals.counts) != windowEpoch) {

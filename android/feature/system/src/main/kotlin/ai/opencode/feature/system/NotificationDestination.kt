@@ -8,10 +8,12 @@ data class NotificationDestination(
 ) {
     val isValid: Boolean
         get() = serverKey.isNotEmpty() && serverKey.toByteArray().size <= 512 &&
-            sessionID.startsWith("ses") && sessionID.toByteArray().size <= 200 &&
-            sessionID.all { it in '0'..'9' || it in 'A'..'Z' || it in 'a'..'z' || it == '_' }
+            ((sessionID.startsWith("ses") && sessionID.toByteArray().size <= 200 &&
+                sessionID.all { it in '0'..'9' || it in 'A'..'Z' || it in 'a'..'z' || it == '_' }) ||
+                UUID_PATTERN.matches(sessionID))
 
     companion object {
+        private val UUID_PATTERN = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
         /** The action of a session notification's explicit intent to the app's launcher activity. */
         const val ACTION_OPEN = "ai.opencode.action.OPEN_SESSION_NOTIFICATION"
         /** Extra keys, matching the notification payload. */

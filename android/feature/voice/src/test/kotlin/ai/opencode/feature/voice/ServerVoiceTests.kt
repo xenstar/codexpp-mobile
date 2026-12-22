@@ -13,6 +13,7 @@ import ai.opencode.core.store.TestStore
 import ai.opencode.server.OpenCodeClient
 import ai.opencode.server.OpenCodeClientError
 import ai.opencode.server.OpenCodeServer
+import ai.opencode.server.OpenCodeProtocol
 import ai.opencode.server.model.OpenCodeHomeSnapshot
 import ai.opencode.server.model.OpenCodeProject
 import ai.opencode.server.model.OpenCodeSession
@@ -98,6 +99,14 @@ class ServerVoiceTests {
         // Loopback port 1 refuses the connection: a real transport error, never off the device.
         val transportErrorResult = DependencyValues.withValues(values) { runBlocking { ServerVoiceClient.liveValue.checkSupport(unreachableServer) } }
         assertEquals(ServerVoiceSupport.unknown, transportErrorResult)
+    }
+
+    @Test fun codexPlusNeverUsesStockVoiceRoutes() = runBlocking {
+        val codex = server.copy(protocol = OpenCodeProtocol.CodexPlus)
+        val values = DependencyValues.testing()
+        val client = DependencyValues.withValues(values) { ServerVoiceClient.liveValue }
+        assertEquals(ServerVoiceSupport.unsupported, DependencyValues.withValues(values) { runBlocking { client.checkSupport(codex) } })
+        assertEquals(emptyList<ServerVoiceModel>(), DependencyValues.withValues(values) { runBlocking { client.models(codex) } })
     }
 
     @Test fun serverVoiceRequestAndResponseShapesMatchServerContract() {

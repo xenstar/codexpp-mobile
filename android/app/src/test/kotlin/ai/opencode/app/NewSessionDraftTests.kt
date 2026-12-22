@@ -9,6 +9,7 @@ import ai.opencode.feature.composer.ComposerAutocompleteAction
 import ai.opencode.feature.composer.modelpicker.ModelDisplayNames
 import ai.opencode.feature.drawer.HomeFeature
 import ai.opencode.feature.session.SessionFeature
+import ai.opencode.feature.session.ListedDirectory
 import ai.opencode.feature.session.currentLevelScale
 import ai.opencode.feature.session.currentModelName
 import ai.opencode.feature.session.effectiveDirectory
@@ -116,7 +117,11 @@ class NewSessionDraftTests {
         store.receive(detailAction(SessionFeature.Action.Autocomplete(ComposerAutocompleteAction.CommandsLoaded(directory(store.state), emptyList())))) {
             it.detail { d -> d.commandsRead() }
         }
-        store.receive(detailAction(SessionFeature.Action.AgentsResponse(Result.success(emptyList()))))
+        store.receive(detailAction(SessionFeature.Action.AgentsResponse(Result.success(emptyList())))) {
+            it.detail { d ->
+                d.copy(agentSelection = d.agentSelection.copy(answeredDirectory = ListedDirectory(d.effectiveDirectory)))
+            }
+        }
         assertEquals(ModelDisplayNames(listOf(laptopModel)), store.state.home?.sessionDetail?.modelDisplayNamesByServer?.value?.get(laptop.persistenceID))
         assertEquals("Laptop 4", store.state.home?.sessionDetail?.currentModelName)
 
@@ -167,7 +172,11 @@ class NewSessionDraftTests {
         store.receive(detailAction(SessionFeature.Action.Autocomplete(ComposerAutocompleteAction.CommandsLoaded(directory(store.state), emptyList())))) {
             it.detail { d -> d.commandsRead() }
         }
-        store.receive(detailAction(SessionFeature.Action.AgentsResponse(Result.success(emptyList()))))
+        store.receive(detailAction(SessionFeature.Action.AgentsResponse(Result.success(emptyList())))) {
+            it.detail { d ->
+                d.copy(agentSelection = d.agentSelection.copy(answeredDirectory = ListedDirectory(d.effectiveDirectory)))
+            }
+        }
         assertEquals(ModelDisplayNames(listOf(studioModel)), store.state.home?.sessionDetail?.modelDisplayNamesByServer?.value?.get(studio.persistenceID))
         assertEquals("Studio 4", store.state.home?.sessionDetail?.currentModelName)
         assertNotNull(store.state.home?.sessionDetail?.currentLevelScale)

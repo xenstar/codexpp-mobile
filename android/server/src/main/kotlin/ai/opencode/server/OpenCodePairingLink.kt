@@ -9,6 +9,7 @@ import ai.opencode.server.model.trimmedWhitespace
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonObject
 import java.util.Base64
 
 /**
@@ -24,9 +25,19 @@ data class OpenCodePairingLink(
     val alternateOrigins: List<String> = emptyList(),
     /** The name the link suggests for the server it pairs, such as “Anomaly Box”. */
     val name: String? = null,
+    /** Which remote-control protocol the link pairs. */
+    val protocol: OpenCodeProtocol = OpenCodeProtocol.OpenCode,
+    /** SHA-256 certificate pin from a Codex++ LAN link, lowercase hex without colons. */
+    val fingerprint: String? = null,
 ) {
     /** Every address to redeem at, in listed order, deduplicated. */
     val candidateOrigins: List<String> get() = (listOf(origin) + alternateOrigins).distinct()
+
+    /** Validate even links constructed by callers rather than decoded from a QR code. */
+    fun validatedCodexPlus(): OpenCodePairingLink? {
+        if (protocol != OpenCodeProtocol.CodexPlus) return null
+        return validatedLink(Payload(code, candidateOrigins, name, protocol, fingerprint))
+    }
 
     /**
      * A custom-scheme deep link that opens the app without a web preview fetching (and
@@ -34,7 +45,13 @@ data class OpenCodePairingLink(
      */
     val deepLinkURL: String
         get() {
-            val items = listOf("code" to code) + candidateOrigins.map { "url" to it } + listOfNotNull(name?.let { "name" to it })
+            val items = buildList {
+                add("code" to code)
+                candidateOrigins.forEach { add("url" to it) }
+                if (protocol == OpenCodeProtocol.CodexPlus) add("protocol" to "codexplus")
+                fingerprint?.let { add("fp" to it) }
+                name?.let { add("name" to it) }
+            }
             return "opencode-ios://pair?" + items.joinToString("&") {
                 percentEncodeQueryComponent(it.first) + "=" + percentEncodeQueryComponent(it.second)
             }
@@ -57,14 +74,22 @@ data class OpenCodePairingLink(
         get() {
             val origins = redeemOrigins
             val first = origins.firstOrNull() ?: return this
-            return OpenCodePairingLink(first, code, origins.drop(1), name)
+            return OpenCodePairingLink(first, code, origins.drop(1), name, protocol, fingerprint)
         }
 
     /** The unauthenticated server descriptor for this link's reachable addresses. */
     val server: OpenCodeServer
         get() {
             val candidates = redeemOrigins
-            return OpenCodeServer(url = candidates[0], username = "opencode", password = "", alternateURLs = candidates.drop(1), name = name)
+            return OpenCodeServer(
+                url = candidates[0],
+                username = "opencode",
+                password = "",
+                alternateURLs = if (protocol == OpenCodeProtocol.CodexPlus) emptyList() else candidates.drop(1),
+                name = name,
+                protocol = protocol,
+                certificateFingerprint = fingerprint,
+            )
         }
 
     /** Every saved server entry this pairing link would replace. */
@@ -73,9 +98,9 @@ data class OpenCodePairingLink(
         val origins = redeemOrigins
         val seen = HashSet<String>()
         return savedServers.filter { saved ->
-            val matches = candidate.supersedes(saved) || origins.any { origin ->
+            val matches = candidate.supersedes(saved) || (saved.protocol == candidate.protocol && origins.any { origin ->
                 saved.url == origin || origin in saved.candidateURLs || saved.matchesOrigin(origin)
-            }
+            })
             matches && seen.add(saved.persistenceID)
         }
     }
@@ -92,6 +117,7 @@ data class OpenCodePairingLink(
             if (trimmed.startsWith("{")) return decodePayload(trimmed)?.let(::validatedLink)
             return decodeDeepLink(trimmed)?.let(::validatedLink)
                 ?: decodePairPage(trimmed)?.let(::validatedLink)
+                ?: decodeCodexPlusLink(trimmed)
                 ?: decodeLink(trimmed)
         }
 
@@ -139,8 +165,11 @@ data class OpenCodePairingLink(
             val unwrapped = text.replace(wrapBreak, "")
             val links = copiedLinks(unwrapped).ifEmpty { copiedLinks(text) }
             val first = links.firstOrNull() ?: return null
-            val origins = links.filter { it.code == first.code }.flatMap { it.candidateOrigins }.distinct()
-            return OpenCodePairingLink(origins[0], first.code, origins.drop(1))
+            val matching = links.filter {
+                it.code == first.code && it.protocol == first.protocol && it.fingerprint == first.fingerprint
+            }
+            val origins = matching.flatMap { it.candidateOrigins }.distinct()
+            return OpenCodePairingLink(origins[0], first.code, origins.drop(1), first.name, first.protocol, first.fingerprint)
         }
 
         private val wrapBreak = Regex("""[ \t]*\r?\n[ \t]*(?![ \t]*\r?\n|(?i:https?|opencode(?:-ios)?)://)""")
@@ -198,7 +227,8 @@ data class OpenCodePairingLink(
         }
 
         /** Whether [text] targets a pairing deep link or the `/auth/connect` endpoint, decodable or not. */
-        fun isPairingEndpoint(text: String): Boolean = isPairingScheme(text) || isPairingHTTPPath(text) || isPairPage(text)
+        fun isPairingEndpoint(text: String): Boolean =
+            isPairingScheme(text) || isPairingHTTPPath(text) || isPairPage(text) || isCodexPlusPairingLink(text)
 
         fun shouldHandleOpenURL(url: String): Boolean = decode(url) != null || isPairingEndpoint(url)
 
@@ -213,10 +243,20 @@ data class OpenCodePairingLink(
 
         /** A code and its addresses as listed, before [validatedLink] checks them. */
         @Serializable
-        private data class Payload(val code: String, val urls: List<String>, val name: String? = null)
+        private data class Payload(
+            val code: String,
+            val urls: List<String>,
+            val name: String? = null,
+            val protocol: OpenCodeProtocol = OpenCodeProtocol.OpenCode,
+            val fingerprint: String? = null,
+        )
 
         private fun decodePayload(text: String): Payload? {
             val payload = try { WireJson.decodeFromString(Payload.serializer(), text) } catch (_: Exception) { return null }
+            if (payload.protocol == OpenCodeProtocol.CodexPlus) {
+                val fields = try { WireJson.parseToJsonElement(text) as? JsonObject } catch (_: Exception) { null } ?: return null
+                if (fields.keys.any { it !in setOf("code", "urls", "name", "protocol", "fingerprint") }) return null
+            }
             if (!isCode(payload.code)) return null
             return payload
         }
@@ -234,6 +274,8 @@ data class OpenCodePairingLink(
             var queryCode: String? = null
             val rawURLs = mutableListOf<String>()
             var linkName: String? = null
+            var rawProtocol: String? = null
+            var rawFingerprint: String? = null
             for ((name, value) in queryItems) {
                 when (name.lowercase()) {
                     "code" -> {
@@ -260,6 +302,14 @@ data class OpenCodePairingLink(
                         if (linkName != null) return null
                         linkName = value.orEmpty()
                     }
+                    "protocol" -> {
+                        if (rawProtocol != null || value.isNullOrEmpty()) return null
+                        rawProtocol = value
+                    }
+                    "fp" -> {
+                        if (rawFingerprint != null || value.isNullOrEmpty()) return null
+                        rawFingerprint = value
+                    }
                     // Reject credential-bearing (`username`, `password`, `token`) or unknown parameters.
                     else -> return null
                 }
@@ -267,17 +317,90 @@ data class OpenCodePairingLink(
             if (pathCode != null && queryCode != null && pathCode != queryCode) return null
             val code = queryCode ?: pathCode ?: return null
             if (!isCode(code)) return null
-            return Payload(code, rawURLs, linkName)
+            val protocol = when (rawProtocol?.lowercase()) {
+                null -> OpenCodeProtocol.OpenCode
+                "codexplus", "codex++" -> OpenCodeProtocol.CodexPlus
+                else -> return null
+            }
+            val fingerprint = if (rawFingerprint == null) null else normalizedFingerprint(rawFingerprint) ?: return null
+            return Payload(code, rawURLs, linkName, protocol, fingerprint)
+        }
+
+        private fun isCodexPlusPairingLink(text: String): Boolean {
+            val link = UrlParts.parse(text.trimmedWhitespace()) ?: return false
+            if (link.scheme?.lowercase() != "https" || link.host.isNullOrEmpty()) return false
+            if (link.user != null || link.password != null || link.rawQuery != null) return false
+            if (link.path.isNotEmpty() && link.path != "/") return false
+            val fragment = link.rawFragment?.ifEmpty { null } ?: return false
+            return parseQueryItems(fragment)?.any { it.first.equals("pair", ignoreCase = true) } == true
+        }
+
+        /**
+         * A Codex++ remote-control link:
+         * `https://<address>/#pair=<code>&fp=<sha256>&alt=<host,host>&net=<id>&ticket=<proof>&cf=<host>`.
+         * Tunnel fields are accepted and ignored; the code and pin are never logged.
+         */
+        private fun decodeCodexPlusLink(text: String): OpenCodePairingLink? {
+            val link = UrlParts.parse(text) ?: return null
+            if (link.scheme?.lowercase() != "https" || link.host.isNullOrEmpty() || link.rawAuthority == null) return null
+            if (link.user != null || link.password != null || link.rawQuery != null) return null
+            if (link.path.isNotEmpty() && link.path != "/") return null
+            if (link.port != null && link.port !in 1..65535) return null
+            val fragment = link.rawFragment?.ifEmpty { null } ?: return null
+            val items = parseQueryItems(fragment) ?: return null
+            var rawPair: String? = null
+            var rawFingerprint: String? = null
+            var rawAlternates: String? = null
+            for ((name, value) in items) {
+                when (name.lowercase()) {
+                    "pair" -> {
+                        if (rawPair != null || value.isNullOrEmpty()) return null
+                        rawPair = value
+                    }
+                    "fp" -> {
+                        if (rawFingerprint != null || value.isNullOrEmpty()) return null
+                        rawFingerprint = value
+                    }
+                    "alt" -> {
+                        if (rawAlternates != null) return null
+                        rawAlternates = value
+                    }
+                    "net", "ticket", "cf" -> Unit
+                    else -> return null
+                }
+            }
+            val code = rawPair?.let(::normalizedCodexPlusCode) ?: return null
+            val fingerprint = if (rawFingerprint == null) null else normalizedFingerprint(rawFingerprint) ?: return null
+            val primary = normalizedOrigin("https://${link.rawAuthority}") ?: return null
+            val alternates = rawAlternates?.split(',')?.map { it.trimmedWhitespace() }.orEmpty()
+            // An explicit `alt` must list real hosts: `alt=`, a trailing comma, or a blank entry is malformed.
+            if (rawAlternates != null && (alternates.isEmpty() || alternates.any { it.isEmpty() || it.any { c -> c.isWhitespace() || c in "/?#@," } })) {
+                return null
+            }
+            val alternateOrigins = alternates.map { host ->
+                val port = link.port?.let { ":$it" }.orEmpty()
+                normalizedOrigin("https://$host$port") ?: return null
+            }.distinct().filter { it != primary }
+            return OpenCodePairingLink(primary, code, alternateOrigins, protocol = OpenCodeProtocol.CodexPlus, fingerprint = fingerprint)
         }
 
         /** One malformed address rejects the whole code. A blank name counts as none. */
         private fun validatedLink(listed: Payload): OpenCodePairingLink? {
-            val code = listed.code
+            val code = if (listed.protocol == OpenCodeProtocol.CodexPlus) {
+                normalizedCodexPlusCode(listed.code) ?: return null
+            } else listed.code
             val addresses = listed.urls.map(::normalizedOrigin)
             if (addresses.isEmpty() || addresses.any { it == null }) return null
             val origins = addresses.filterNotNull().distinct()
             val name = listed.name?.trimmedWhitespace()?.ifEmpty { null }
-            return OpenCodePairingLink(origins[0], code, origins.drop(1), name)
+            if (listed.protocol == OpenCodeProtocol.CodexPlus && origins.any { !it.startsWith("https://") }) return null
+            // A Codex++ pin stored in a JSON payload must be as well-formed as one from a link.
+            val fingerprint = when {
+                listed.protocol != OpenCodeProtocol.CodexPlus -> listed.fingerprint
+                listed.fingerprint == null -> null
+                else -> normalizedFingerprint(listed.fingerprint) ?: return null
+            }
+            return OpenCodePairingLink(origins[0], code, origins.drop(1), name, listed.protocol, fingerprint)
         }
 
         private fun decodeLink(text: String): OpenCodePairingLink? {
@@ -327,5 +450,16 @@ data class OpenCodePairingLink(
         /** Base64url, as the server mints them. */
         private fun isCode(code: String): Boolean =
             code.isNotEmpty() && code.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
+
+        private fun normalizedCodexPlusCode(raw: String): String? {
+            if (raw.any { it !in 'A'..'Z' && it !in 'a'..'z' && it !in '0'..'9' && it != '-' && !it.isWhitespace() }) return null
+            val code = raw.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }
+            return code.takeIf { it.length == 8 }
+        }
+
+        private fun normalizedFingerprint(raw: String): String? {
+            val normalized = raw.trimmedWhitespace().replace(":", "").lowercase()
+            return normalized.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+        }
     }
 }
