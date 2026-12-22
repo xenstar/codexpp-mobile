@@ -1,11 +1,11 @@
-name: Feature request
-description: Suggest an improvement for Codex++ Android Beta
+name: 功能建议
+description: 为 Codex++ Android Beta 提出改进建议
 labels: ["enhancement"]
 body:
   - type: textarea
     id: description
     attributes:
-      label: What do you want, and why?
-      description: Describe the problem it solves and how it fits the beta focus on reliable pairing, sending, history, and state sync.
+      label: 你希望增加什么功能？为什么？
+      description: 请描述它解决什么问题，以及它如何符合 Beta 阶段对可靠配对、发送、历史和状态同步的重点。
     validations:
       required: true

@@ -1,54 +1,49 @@
-# OpenCode for Android (Codex++ Android fork)
+# OpenCode for Android（Codex++ Android 分支）
 
-The OpenCode app for Android, in Kotlin with Jetpack Compose and Material 3
-Expressive. The iOS app is the spec: same features, flows, copy and server contract, with
-Android-native visuals. Contributor and agent rules are in [AGENTS.md](AGENTS.md); parity with
-iOS is tracked file by file in [docs/parity](docs/parity/README.md).
+[中文](README.md) | [English](README.en.md)
 
-## Contributing
+这是使用 Kotlin、Jetpack Compose 和 Material 3 Expressive 编写的 Android 客户端。
+上游以 iOS 应用作为功能、流程、文案和服务端协议规格，Android 端提供原生视觉。
+贡献者和 Agent 规则见 [AGENTS.md](AGENTS.md)，与 iOS 的功能对照见
+[docs/parity](docs/parity/README.md)。
 
-This community fork welcomes issues and pull requests. See the repository-root
-[README](../README.md) for the beta scope, privacy rules, build commands, and contribution guidance.
+## 当前分支说明
 
-## Try it on Android
+本仓库是社区分支，当前 Beta 的 Codex++ 适配只针对 Android。测试 APK、当前状态和贡献方式请先阅读根目录 [README](../README.md)、[STATUS.md](../STATUS.md) 和 [backlog.md](../backlog.md)。
 
-**From Google Play (Anomaly team):** open
-https://play.google.com/apps/internaltest/4698009188042349382 with your @anoma.ly Google
-account, tap **Become a tester**, then install OpenCode from Play. Every release (an `android/v*` GitHub
-Release) arrives as a Play update. Details in [docs/releasing.md](docs/releasing.md).
+上游的 Google Play 内测、`dev` 分支自动发布和签名发布流程在本分支没有启用；不要按上游发布文档直接操作。
 
-**Sideload instead:** every release has an APK on its
-[GitHub release](https://github.com/anomalyco/opencode-mobile/releases/latest). It runs on
-Android 13 or newer.
+## 参与贡献
 
-1. On your phone, open
-   [opencode-android.apk](https://github.com/anomalyco/opencode-mobile/releases/latest/download/opencode-android.apk).
-2. Open the downloaded file. Android asks to allow installing apps from your browser: tap
-   **Settings**, turn on **Allow from this source**, then go back and tap **Install**.
-3. Open **OpenCode** and pair with your computer: run `opencode pair --remote` there (works from
-   any network) or type `/pair` in OpenCode, then scan the code. **Enter a Server Manually**
-   works too.
+欢迎提交 Issue 和 Pull Request。较大的协议、安全或界面改动请先创建 Issue 讨论。提交前请先阅读根目录 README 中的 Beta 范围、隐私规则和构建命令。
 
-To update, install a newer release's APK over it. The APK and the Google Play build are signed
-with different keys, so to switch from one to the other, uninstall first.
+## 下载与安装测试版
 
-To install from a computer instead: `adb install -r opencode-android.apk`.
+测试版 APK 发布在根仓库的 [Releases](https://github.com/xenstar/codex-relay-mobile/releases)。
 
-Every push to `dev` that changes `android/` also publishes a debug build as the rolling
-[`android/dev-latest` pre-release](https://github.com/anomalyco/opencode-mobile/releases/tag/android/dev-latest).
-It installs beside the release app, and its version (Settings, at the bottom) ends with the
-commit it was built from (for example `0.1.0-6be3053`). Each one is signed with a new debug key,
-so uninstall the previous debug build before installing the next.
+当前测试构建：
 
-## Build
+1. 下载 `CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk`。
+2. 在 Android 手机上允许浏览器或文件管理器安装未知来源应用。
+3. 安装后配对 Codex++ 桌面端。
+
+也可以通过电脑安装：
 
 ```sh
-scripts/check.sh                 # assemble, lint and unit tests for every module (what CI runs)
-./gradlew :app:assembleDebug     # app/build/outputs/apk/debug/app-debug.apk
+adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk
 ```
 
-Needs JDK 17 and the Android SDK with platform 37.
+这是 debug 签名的 Beta 测试包，不是生产签名版本；如果之前安装的是不同签名的调试包，需要先卸载旧版本。
 
-## License
+## 构建
 
-OpenCode Android is licensed under the [MIT License](../LICENSE).
+```sh
+scripts/check.sh                 # 所有模块的 assemble、lint 和单元测试（与 CI 相同）
+./gradlew :app:assembleDebug     # 输出 app/build/outputs/apk/debug/app-debug.apk
+```
+
+需要 JDK 17 和包含 Platform 37 的 Android SDK。
+
+## 许可证
+
+OpenCode Android 使用 [MIT License](../LICENSE)。

@@ -1,78 +1,80 @@
-# Codex++ Android — Public Backlog
+# Codex++ Android — 公开任务列表
 
-> Last updated: 2026-12-22
+[中文](backlog.md) | [English](backlog.en.md)
+
+> 最后更新：2026-12-22
 >
-> This is the sanitized public backlog for the Codex++ Android beta. It summarizes the work that is safe and useful to share with contributors. Private test logs, credentials, local test-machine paths, and raw evidence are intentionally not included. For the working/not-working evidence summary, see [STATUS.md](STATUS.md).
+> 这是 Codex++ Android Beta 的公开任务列表，只保留适合公开给贡献者的内容。私有测试日志、凭据、本地测试机路径和原始证据不会包含在这里。当前可用/不可用的证据总结见 [STATUS.md](STATUS.md)。
 
-## Beta objective
+## Beta 目标
 
-Make the 20 percent of mobile workflow that matters work reliably: **pair securely, view a desktop thread, continue the conversation, stop work when needed, and keep state aligned with the desktop**.
+先把移动端最有价值的 20% 工作做可靠：**安全配对、查看桌面线程、继续对话、需要时停止任务，并让手机状态与桌面端保持一致。**
 
-## Platform scope
+## 平台范围
 
-- **Android:** Codex++ adapter implemented; current beta focus.
-- **iOS:** upstream OpenCode source is present, but there is no Codex++ adapter, build validation, or acceptance coverage yet.
+- **Android：** 已实现 Codex++ 适配，是当前 Beta 重点。
+- **iOS：** 包含上游 OpenCode 源码，但还没有 Codex++ 适配、构建验证或验收覆盖。
 
-## Immediate blockers
+## 当前阻塞项
 
-These are the issues most worth fixing before adding new features:
+这些是添加新功能前最值得优先修复的问题：
 
-- [ ] Sending a message fails on some real Codex++ desktop and phone setups.
-- [ ] Running tasks do not reliably appear as active on the phone.
-- [ ] Conversation state can diverge from what is actually happening on the desktop.
-- [ ] Long threads can load an incomplete message history.
-- [ ] Agent and model selection can disagree with the desktop.
-- [ ] Scrolling, streaming, and navigation still feel slower than the official OpenCode app.
-- [ ] Real-device acceptance is incomplete across Android versions, desktops, and network changes.
+- [ ] 在部分真实 Codex++ 桌面端和手机组合上，发送消息会失败。
+- [ ] 运行中的任务在手机端不能可靠显示为运行中。
+- [ ] 会话状态可能与桌面端实际发生的情况不一致。
+- [ ] 长线程可能加载不完整的历史消息。
+- [ ] Agent 和模型选择可能与桌面端不一致。
+- [ ] 滚动、流式输出和页面切换仍慢于官方 OpenCode 应用。
+- [ ] 真实设备验收尚未覆盖不同 Android 版本、桌面端和网络切换。
 
-## Task board
+## 任务列表
 
-| ID | Area | Status | Current outcome / next step |
+| ID | 领域 | 状态 | 当前结果 / 下一步 |
 | --- | --- | --- | --- |
-| CPM-1 | Stock OpenCode Android protocol trace | Done | Pairing, authentication, event, and session requests were recorded with sanitized fixtures. |
-| CPM-2 | Map Codex++ desktop sessions to phone operations | In progress | Route mapping and sanitized fixtures are recorded; the final acceptance gate remains open. |
-| CPM-3 | Test the unmodified Android app with Codex++ | In progress | The fork decision is documented; the final acceptance gate remains open. |
-| CPM-4 | Implement the Android connection path | In progress | Codex++ adapter and server guards are implemented; real phone and desktop acceptance still needs work. |
-| CPM-5 | Device permissions and revocation | In progress | Adapter-level boundaries exist; expiry, replay, host, role, and live revocation enforcement still need validation. |
-| CPM-6 | OpenTunnel remote access | Planned | Not started. Revisit after the core local/LAN flow is stable. |
-| CPM-7 | Cloudflare and private connection options | Planned | Not started. Must preserve trusted endpoints and device permissions. |
-| CPM-8 | Continue conversations and handle approvals | In progress | Send, stream, stop, and limited approval paths exist; real-world sending and approval behavior still need fixes and verification. |
-| CPM-9 | Sleep and network recovery | In progress | Reconnect, revocation, and recovery paths are covered in mock/emulator tests; real phone sleep and network-change testing remains. |
-| CPM-10 | Notifications | Deferred | Intentionally outside the first beta scope. Focus on connection, sending, and state sync first. |
-| CPM-11 | OpenTunnel vs Cloudflare benchmarks | Planned | Not started. |
-| CPM-12 | Windows and Android acceptance tests | In progress | Mock/emulator checks exist; real desktop and phone acceptance is incomplete. |
-| CPM-13 | Agent and model selection | In progress | Mapping and empty-state handling exist, but real desktop selection remains unreliable and needs verification. |
-| CPM-14 | UI smoothness and performance | In progress | Polling cadence has been examined; a fair debug-vs-release frame benchmark against OpenCode is still missing. |
-| CPM-15 | Match app state to desktop state | In progress | Thread status and attention markers were improved in tests; running-task synchronization is still broken in real use. |
-| CPM-16 | Complete conversation history | In progress | Reload and restart paths are covered in tests; real desktop history completeness still needs verification. |
-| CPM-17 | Create a new session from the phone | In progress | The mock-tested flow exists; real desktop validation and bug fixing remain. |
+| CPM-1 | 跟踪官方 OpenCode Android 协议 | 已完成 | 已用脱敏样例记录配对、认证、事件和会话请求。 |
+| CPM-2 | 映射 Codex++ 桌面会话到手机操作 | 进行中 | 已记录路由映射和脱敏样例；最终验收关卡仍开放。 |
+| CPM-3 | 用 Codex++ 测试未修改的 Android 应用 | 进行中 | 已记录选择 fork 的决定；最终验收关卡仍开放。 |
+| CPM-4 | 实现 Android 连接路径 | 进行中 | Codex++ 适配器和服务端边界已实现；真实手机和桌面验收仍需完成。 |
+| CPM-5 | 设备权限和撤销 | 进行中 | 已有适配器层面的边界；过期、重放、主机、角色和实时撤销仍需验证。 |
+| CPM-6 | OpenTunnel 远程访问 | 计划中 | 尚未开始；先等本地/LAN 核心流程稳定。 |
+| CPM-7 | Cloudflare 和私有连接方案 | 计划中 | 尚未开始；必须保留可信端点和设备权限。 |
+| CPM-8 | 继续对话和处理审批 | 进行中 | 已有发送、流式、停止和有限审批路径；真实发送和审批行为仍需修复和验证。 |
+| CPM-9 | 休眠和网络恢复 | 进行中 | 重连、撤销和恢复路径已有模拟/模拟器测试；真实手机休眠和网络切换测试仍缺失。 |
+| CPM-10 | 通知 | 暂缓 | 明确不属于首个 Beta 范围；先集中处理连接、发送和状态同步。 |
+| CPM-11 | OpenTunnel 与 Cloudflare 基准测试 | 计划中 | 尚未开始。 |
+| CPM-12 | Windows 和 Android 验收测试 | 进行中 | 已有模拟/模拟器检查；真实桌面和手机验收不完整。 |
+| CPM-13 | Agent 和模型选择 | 进行中 | 已有映射和空状态处理，但真实桌面选择仍不可靠，需要验证。 |
+| CPM-14 | UI 流畅度和性能 | 进行中 | 已检查轮询节奏；仍缺少与 OpenCode 公平对比的调试/发布版帧率基准。 |
+| CPM-15 | 让应用状态匹配桌面状态 | 进行中 | 线程状态和提醒标记已在测试中改进；真实使用中运行状态同步仍然损坏。 |
+| CPM-16 | 完整会话历史 | 进行中 | 重载和重启路径已有测试；真实桌面历史完整性仍需验证。 |
+| CPM-17 | 从手机创建新会话 | 进行中 | 已有模拟测试流程；真实桌面验证和问题修复仍未完成。 |
 
-## How contributors can help
+## 贡献者可以如何帮助
 
-Pick one of the immediate blockers or a CPM task and open an issue or pull request. High-value contributions:
+选择一个当前阻塞项或 CPM 任务，然后创建 Issue 或 Pull Request。高价值贡献包括：
 
-- Reproduce a bug on a real phone and real Codex++ desktop.
-- Add a focused failing test before fixing a protocol or state bug.
-- Improve message send/echo and running-task synchronization.
-- Benchmark the current build against the official OpenCode app.
-- Improve connection recovery after sleep, Wi-Fi changes, and credential revocation.
-- Improve this backlog by splitting vague items into testable issues.
+- 在真实手机和真实 Codex++ 桌面端复现 Bug。
+- 修复协议或状态 Bug 前先添加一个聚焦的失败测试。
+- 改进消息发送/回显和运行任务同步。
+- 用官方 OpenCode 应用做基准对比。
+- 改进休眠、Wi-Fi 切换和凭据撤销后的连接恢复。
+- 把模糊任务拆成可测试的 Issue。
 
-When opening a pull request:
+提交 Pull Request 时：
 
-1. Link the relevant CPM item or issue.
-2. Keep the change focused.
-3. Include tests where practical.
-4. State which real-device or emulator checks were run.
-5. Remove pairing links, tokens, cookies, personal paths, and private screenshots.
+1. 关联对应的 CPM 任务或 Issue。
+2. 保持改动聚焦。
+3. 尽可能补充测试。
+4. 说明运行过哪些真实设备或模拟器检查。
+5. 删除配对链接、令牌、Cookie、个人路径和私人截图。
 
-## Privacy rule
+## 隐私规则
 
-This repository is public. Do not paste raw logs or screenshots that contain:
+本仓库是公开的。不要在 Issue、日志或截图中粘贴以下内容：
 
-- pairing codes or pairing links,
-- access tokens, cookies, or API keys,
-- local usernames or home-directory paths,
-- private repository names,
-- home or office IP addresses,
-- personal email addresses or account details.
+- 配对码或配对链接；
+- 访问令牌、Cookie 或 API Key；
+- 本地用户名或主目录路径；
+- 私人仓库名；
+- 家庭或公司 IP 地址；
+- 个人邮箱或账号信息。

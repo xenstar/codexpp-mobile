@@ -45,6 +45,8 @@ Codex++ 在桌面上管理会话和任务，但离开电脑后很难继续跟进
 
 本项目基于 MIT 许可的 [OpenCode Mobile](https://github.com/anomalyco/opencode-mobile) 分支开发，加入 Android Codex++ 协议适配层。它不是 OpenCode 官方应用，也不是 Codex++ 或 codex-Relay 的官方项目。
 
+分支来源、范围和归属说明见 [FORK.md](FORK.md)。
+
 ## 平台状态
 
 | 平台 | Codex++ 支持 | 当前状态 |

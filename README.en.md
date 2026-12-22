@@ -4,7 +4,7 @@
 
 Connect an Android phone to a desktop running Codex++ so you can view and continue desktop conversations from your phone.
 
-[![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)](STATUS.md)
+[![Status: Beta](https://img.shields.io/badge/status-beta-orange.svg)](STATUS.en.md)
 [![Platform: Android 13+](https://img.shields.io/badge/platform-Android%2013%2B-3ddc84.svg)](android)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/xenstar/codex-relay-mobile/pulls)
@@ -45,6 +45,8 @@ Codex++ manages conversations and work on the desktop, but it is hard to keep fo
 
 This project is a modified fork of the MIT-licensed [OpenCode Mobile](https://github.com/anomalyco/opencode-mobile) with an Android Codex++ protocol adapter. It is not an official OpenCode app and is not an official Codex++ or codex-Relay project.
 
+See [FORK.en.md](FORK.en.md) for fork provenance and scope.
+
 ## Platform status
 
 | Platform | Codex++ support | Current state |
@@ -54,7 +56,7 @@ This project is a modified fork of the MIT-licensed [OpenCode Mobile](https://gi
 
 ## What works and what does not
 
-This summary is based on existing unit tests, mock servers, emulator checks, and limited real-environment testing. See [STATUS.md](STATUS.md) and [backlog.md](backlog.md) for the evidence breakdown.
+This summary is based on existing unit tests, mock servers, emulator checks, and limited real-environment testing. See [STATUS.en.md](STATUS.en.md) and [backlog.en.md](backlog.en.md) for the evidence breakdown.
 
 | Capability | Current state |
 | --- | --- |
@@ -128,7 +130,7 @@ Help is especially welcome in these areas:
 
 Before opening a PR:
 
-1. Link the relevant [backlog.md](backlog.md) item or issue.
+1. Link the relevant [backlog.en.md](backlog.en.md) item or issue.
 2. Keep each PR focused on one problem.
 3. Add relevant tests and report the commands you ran.
 4. State what was verified on a real device or emulator.
@@ -136,7 +138,7 @@ Before opening a PR:
 
 ## Security and privacy
 
-- Report security vulnerabilities privately using [SECURITY.md](SECURITY.md); do not open a public issue first.
+- Report security vulnerabilities privately using [SECURITY.en.md](SECURITY.en.md); do not open a public issue first.
 - Never post pairing links, pairing codes, access tokens, cookies, private repository paths, or home/office network addresses.
 - The repository has Secret Scanning, Push Protection, branch protection, and private vulnerability reporting enabled. The default branch rejects force pushes and deletions and requires linear history and resolved conversations.
 

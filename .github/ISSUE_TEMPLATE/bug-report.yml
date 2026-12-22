@@ -1,43 +1,43 @@
-name: Bug report
-description: Report something broken in Codex++ Android Beta
+name: Bug 报告
+description: 报告 Codex++ Android Beta 中无法正常工作的问题
 labels: ["bug"]
 body:
   - type: textarea
     id: description
     attributes:
-      label: Description
-      description: What happened, and what did you expect instead? Do not include pairing links, tokens, personal paths, or private screenshots.
+      label: 问题描述
+      description: 实际发生了什么？你期望的结果是什么？请勿包含配对链接、令牌、个人路径或私人截图。
     validations:
       required: true
 
   - type: input
     id: app-version
     attributes:
-      label: App version
-      description: Shown in the app's Settings
+      label: 应用版本
+      description: 可在应用的“设置”中查看
     validations:
       required: false
 
   - type: input
     id: device
     attributes:
-      label: Device and OS version
-      placeholder: e.g., Pixel 9 on Android 16
+      label: 手机型号和系统版本
+      placeholder: 例如：Pixel 9 / Android 16
     validations:
       required: false
 
   - type: input
     id: opencode-version
     attributes:
-      label: Codex++ desktop version
-      description: The version shown in the Codex++ desktop application
+      label: Codex++ 桌面端版本
+      description: Codex++ 桌面应用中显示的版本
     validations:
       required: false
 
   - type: textarea
     id: reproduce
     attributes:
-      label: Steps to reproduce
+      label: 复现步骤
       placeholder: |
         1.
         2.
@@ -48,7 +48,7 @@ body:
   - type: textarea
     id: screenshot
     attributes:
-      label: Screenshot or recording
-      placeholder: Redact personal information, pairing details, tokens, paths, and private conversation content before attaching.
+      label: 截图或录屏
+      placeholder: 附加前请先遮挡个人信息、配对信息、令牌、路径和私人对话内容。
     validations:
       required: false

@@ -1,36 +1,38 @@
-# Security Policy
+# 安全策略
 
-## Supported versions
+[中文](SECURITY.md) | [English](SECURITY.en.md)
 
-| Version | Status |
+## 支持的版本
+
+| 版本 | 状态 |
 | --- | --- |
-| `0.9.11-codexpp.1` beta | Security reports accepted on a best-effort basis |
+| `0.9.11-codexpp.1` Beta | 按尽力而为原则接受安全报告 |
 
-This project is a beta and is not ready for production deployment.
+本项目仍处于 Beta 阶段，不适合生产环境部署。
 
-## Reporting a vulnerability
+## 报告漏洞
 
-Do **not** open a public issue for a vulnerability or credential leak.
+**不要**为漏洞或凭据泄露创建公开 Issue。
 
-Use GitHub's private vulnerability reporting:
+请使用 GitHub 私密漏洞报告：
 
 https://github.com/xenstar/codex-relay-mobile/security/advisories/new
 
-Include:
+报告中请包含：
 
-- the affected app version and commit if known,
-- Android version and phone model,
-- Codex++ desktop version and operating system,
-- impact and reproduction steps,
-- whether the issue affects pairing, credentials, transport, local storage, approvals, or the adapter's request boundaries.
+- 受影响的版本和提交（如果知道）；
+- Android 版本和手机型号；
+- Codex++ 桌面版本和操作系统；
+- 影响范围和复现步骤；
+- 问题涉及配对、凭据、传输、本地存储、审批还是适配器请求边界。
 
-Redact all pairing links, pairing codes, access tokens, cookies, local usernames, home-directory paths, private repository names, and private network addresses before attaching logs or screenshots.
+附加日志或截图前，请删除所有配对链接、配对码、访问令牌、Cookie、本地用户名、主目录路径、私人仓库名和私有网络地址。
 
-Do not test against servers or devices you do not own or have explicit permission to test.
+不要测试不属于你或没有明确授权的服务器和设备。
 
-## Security model and current gaps
+## 安全模型和当前缺口
 
-- Device credentials are intended to be scoped to one paired device and revocable.
-- The client must not expose local Codex++ endpoints, local master tokens, or privileged desktop operations to an unauthorized phone.
-- Expired/replayed pairing codes, revocation, wrong-host handling, and permission boundaries still need real-device acceptance; see [STATUS.md](STATUS.md).
-- Report leaked secrets immediately through private vulnerability reporting. If a secret was committed, rotate it first and then report the affected commit.
+- 设备凭据应只对一个已配对设备生效，并且可以被撤销。
+- 客户端不得向未授权手机暴露本地 Codex++ 端点、本地 master token 或桌面端高权限操作。
+- 过期/重放配对码、撤销、错误主机处理和权限边界仍需真实设备验收；见 [STATUS.md](STATUS.md)。
+- 如发现密钥泄漏，请立即通过私密漏洞报告告知。如果密钥已经提交到仓库，请先轮换密钥，再报告受影响的提交。

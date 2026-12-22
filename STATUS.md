@@ -1,53 +1,55 @@
-# Codex++ Android — Beta Status
+# Codex++ Android — Beta 状态
 
-Updated: 2026-12-22
+[中文](STATUS.md) | [English](STATUS.en.md)
 
-This file separates **implemented and test-covered paths** from **verified real-device behavior**. A checked mock, emulator, or unit-test path is not the same as acceptance on a real Android phone and a real Codex++ desktop.
+更新日期：2026-12-22
 
-## Platform support
+本文件用于区分**已经实现并有测试覆盖的路径**和**已经在真实设备上验证的行为**。单元测试、模拟服务器或模拟器上通过，不等于已经在真实 Android 手机和真实 Codex++ 桌面端验收通过。
 
-| Platform | Codex++ adapter | Status |
+## 平台支持
+
+| 平台 | Codex++ 适配 | 状态 |
 | --- | --- | --- |
-| Android | Yes | Beta; buildable and testable, real-device acceptance incomplete |
-| iOS | No | Upstream OpenCode iOS source only; Codex++ pairing, chat, and build validation are not done |
+| Android | 有 | Beta；可以构建和测试，真实设备验收不完整 |
+| iOS | 无 | 仅包含上游 OpenCode iOS 源码；Codex++ 配对、聊天和构建验证均未完成 |
 
-## Implemented and covered by mock/emulator tests
+## 已实现并有模拟/模拟器测试覆盖
 
-| Area | Evidence level | Remaining gap |
+| 领域 | 证据级别 | 仍存在的缺口 |
 | --- | --- | --- |
-| Pairing, connection, clean reopen | Mock/emulator | Full real-phone and desktop matrix missing |
-| Thread list and opening threads | Mock/emulator | Real desktop regression run incomplete |
-| Unsupported operations hidden or return safe errors | Unit/mock | Recheck after protocol changes |
-| Streamed responses, stop, limited approve/reject | Mock/emulator path | Real desktop send/echo still fails in practice; live approval round-trip incomplete |
-| Sleep/network switch, stale cache, process restart, revocation, offline uncertainty | Mock/emulator | Real phone network-switch and timing tests remain open |
-| Agent/model mapping, restore, empty state | Unit/mock | Changing the desktop's next request is not done or verified |
-| Polling/network cadence | Unit/mock | No fair frame benchmark against stock OpenCode |
-| Thread status and attention markers | Test-level | Running-state synchronization with a real desktop is still broken |
-| Long-thread history, reconnect, restart, server paging | Mock/emulator | Real desktop long threads can still show incomplete history |
-| New session draft, first send, drawer entry, stop | Mock/emulator | Real desktop validation pending |
+| 配对、连接、干净重启后重新打开 | 模拟/模拟器 | 缺少完整真实手机和桌面组合测试 |
+| 会话列表和打开线程 | 模拟/模拟器 | 缺少真实桌面回归测试 |
+| 不支持的操作隐藏或返回安全错误 | 单元/模拟 | 协议变更后需要重新检查 |
+| 流式响应、停止、有限审批 | 模拟/模拟器路径 | 真实桌面发送/回显仍会失败；真实审批闭环未完成 |
+| 休眠/网络切换、陈旧缓存、进程重启、撤销、离线不确定性 | 模拟/模拟器 | 真实手机网络切换和时序测试仍未完成 |
+| Agent/模型映射、恢复、空状态 | 单元/模拟 | 尚未实现或验证“选择后改变桌面端下一次请求” |
+| 轮询和网络节奏 | 单元/模拟 | 尚缺少与官方 OpenCode 同设备对比的帧率基准 |
+| 线程状态和提醒标记 | 测试级别 | 与真实桌面端的运行状态同步仍然有问题 |
+| 长线程历史、重连、重启、服务端分页 | 模拟/模拟器 | 真实桌面长线程仍可能显示不完整历史 |
+| 新会话草稿、首次发送、抽屉入口、停止 | 模拟/模拟器 | 仍需真实桌面验证 |
 
-## Known broken or unverified
+## 已知损坏或尚未验证
 
-- **Message sending/echo on real Codex++ desktop setups** can fail or behave inconsistently.
-- **Running task state** on the phone does not reliably match the desktop.
-- **History completeness** on long real threads still needs verification and fixes.
-- **Agent/model selection** does not yet reliably change the model or agent used by the desktop.
-- **Real-device acceptance** is incomplete across phone models, Android versions, Windows/macOS desktop combinations, sleep, and network transitions.
-- **Revocation and security boundaries** need live tests for expired/replayed pairing codes, revoke behavior, wrong hosts, and local-master-token rejection.
-- **Live approvals** for command execution and file changes need a complete desktop round-trip test.
-- **Long-history and concurrent-writer tests** are still open.
-- **UI smoothness** has no same-device benchmark against the stock OpenCode app yet.
+- **真实 Codex++ 桌面端上的消息发送和回显**可能失败或行为不一致。
+- **运行中的任务状态**在手机端和桌面端之间仍可能不一致。
+- **历史消息完整性**在真实长线程中仍有缺失或顺序不一致的问题，需要继续验证和修复。
+- **Agent/模型选择**目前还不能可靠地改变桌面端下一次请求使用的模型或 Agent。
+- **真实设备验收**不完整，尚未覆盖不同手机型号、Android 版本、Windows/macOS 桌面、休眠和网络切换。
+- **撤销和安全边界**仍需验证过期/重放的配对码、撤销行为、错误主机和本地 master token 拒绝。
+- **实时审批**（命令执行、文件修改）仍需要完整的桌面端往返测试。
+- **长历史和并发写入**测试仍未完成。
+- **UI 流畅度**还没有与官方 OpenCode 应用的同设备基准对比。
 
-## Intentionally incomplete or out of first-beta scope
+## 首个 Beta 暂不包含或尚未完成
 
-- Attachments and file uploads.
-- Rich approval responses such as "Always", rejection text, questions/forms, permission grants, and MCP elicitation.
-- Notifications and sound.
-- OpenTunnel, Cloudflare, and other remote-connection providers.
-- WebSocket transport; the current Codex++ event path uses `/api/changes` long-polling.
-- Complete HTTPS deep-link intent handling.
-- iOS Codex++ implementation.
+- 附件和文件上传。
+- 复杂审批响应，例如 “Always”、拒绝原因、问题/表单、权限授予和 MCP elicitation。
+- 通知和声音。
+- OpenTunnel、Cloudflare 和其他远程连接方案。
+- WebSocket 传输；当前 Codex++ 事件路径使用 `/api/changes` 长轮询。
+- 完整的 HTTPS deep link intent 处理。
+- iOS 端 Codex++ 实现。
 
-## Security notes
+## 安全说明
 
-This is a beta. Do not expose a Codex++ desktop to an untrusted network based on this client's current state. Pair only with your own trusted desktop and a unique, revocable device credential. See [SECURITY.md](SECURITY.md) for private reporting.
+这是 Beta 版本。在当前状态下，不要把 Codex++ 桌面端暴露到不受信任的网络。只与你自己信任的桌面端配对，并使用单独且可撤销的设备凭据。漏洞请按 [SECURITY.md](SECURITY.md) 私下报告。
