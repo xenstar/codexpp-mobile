@@ -98,7 +98,7 @@ class CodexPlusContinuationTests {
     }
 
     @Test
-    fun successiveIdenticalSubmissionsRequireDistinctNewItems() = runTest {
+    fun successiveIdenticalSubmissionsEachReportTheirOwnLocalId() = runTest {
         var posts = 0
         val fixture = WireFixture { request ->
             when (request.route) {
@@ -112,9 +112,16 @@ class CodexPlusContinuationTests {
         }
         try {
             val client = OpenCodeClient.liveValue
-            assertEquals("u1", client.sendDeliveredPrompt(server(fixture), "t1", "same", OpenCodeDelivery.Steer))
-            assertEquals("u2", client.sendDeliveredPrompt(server(fixture), "t1", "same", OpenCodeDelivery.Steer))
+            val first = client.sendDeliveredPrompt(server(fixture), "t1", "same", OpenCodeDelivery.Steer)
+            val second = client.sendDeliveredPrompt(server(fixture), "t1", "same", OpenCodeDelivery.Steer)
+            // HTTP 200 is delivery, so each send reports its own generated id without waiting for
+            // the desktop echo; two identical prompts never share an id.
+            assertTrue("expected a generated local id, got $first", first.startsWith("codexpp-"))
+            assertTrue("expected a generated local id, got $second", second.startsWith("codexpp-"))
+            assertNotEquals(first, second)
             assertEquals(2, fixture.httpRequests.count { it.route == "POST /api/threads/t1/messages" })
+            // Only the preflight snapshot precedes each POST: no read-back polls after a 200.
+            assertEquals(2, fixture.httpRequests.count { it.route == "GET /api/threads/t1" })
         } finally { fixture.close() }
     }
 
@@ -144,7 +151,7 @@ class CodexPlusContinuationTests {
     }
 
     @Test
-    fun acceptedPostConfirmsADelayedTrimmedSteeringEchoWithoutOpeningAStream() = runTest {
+    fun acceptedPostIsDeliveredImmediatelyWithoutWaitingForItsDelayedEcho() = runTest {
         var posts = 0
         var readsAfterPost = 0
         val fixture = WireFixture { request ->
@@ -171,16 +178,21 @@ class CodexPlusContinuationTests {
             val id = OpenCodeClient.liveValue.sendDeliveredPrompt(
                 server(fixture), "t1", "  hello there \n", OpenCodeDelivery.Steer,
             )
-            assertEquals("recorded-1", id)
+            // The desktop trims the prompt and records it as a steering item only after a delay.
+            // HTTP 200 already settled delivery, so the send returns without reading that echo.
+            assertTrue("expected a generated local id, got $id", id.startsWith("codexpp-"))
             assertEquals(1, posts)
-            assertEquals(3, readsAfterPost)
-            assertEquals(4, fixture.httpRequests.count { it.route == "GET /api/threads/t1" })
+            assertEquals(0, readsAfterPost)
+            assertEquals(
+                listOf("GET /api/threads/t1", "POST /api/threads/t1/messages"),
+                fixture.httpRequests.map { it.route },
+            )
             assertTrue(fixture.requests.none { it.path.endsWith("/stream") })
         } finally { fixture.close() }
     }
 
     @Test
-    fun acceptedPostWhoseEchoNeverArrivesIsUnconfirmedAndNeverReplayed() = runTest {
+    fun acceptedPostWhoseEchoNeverArrivesIsStillDelivered() = runTest {
         var posts = 0
         var readsAfterPost = 0
         val fixture = WireFixture { request ->
@@ -197,12 +209,12 @@ class CodexPlusContinuationTests {
             }
         }
         try {
-            val error = clientError {
-                OpenCodeClient.liveValue.sendDeliveredPrompt(server(fixture), "t1", "lost echo", OpenCodeDelivery.Steer)
-            }
-            assertEquals(409, error.statusCode)
+            val id = OpenCodeClient.liveValue.sendDeliveredPrompt(server(fixture), "t1", "lost echo", OpenCodeDelivery.Steer)
+            // A 200 with no visible echo is still delivery: only ambiguous transport failures are
+            // read back or failed closed.
+            assertTrue("expected a generated local id, got $id", id.startsWith("codexpp-"))
             assertEquals(1, posts)
-            assertTrue("polled ${readsAfterPost} times", readsAfterPost >= 21)
+            assertEquals(0, readsAfterPost)
         } finally { fixture.close() }
     }
 

@@ -61,9 +61,11 @@ Codex++ 在桌面上管理会话和任务，但离开电脑后很难继续跟进
 | 能力 | 当前状态 |
 | --- | --- |
 | 配对、手动地址和服务器连接 | 已实现，模拟/模拟器路径已验证；真实设备组合仍需完整验收 |
-| 会话列表与打开线程 | 已实现并通过模拟/模拟器测试 |
-| 历史消息、重启与重新连接恢复 | 多批游标分页与可续传线程视图帧已按 v2.9.16 协议做模拟测试；真实长线程验收仍待完成 |
-| 发送消息、流式输出、停止 | 延迟回读、去首尾空白比对与不自动重发已有模拟测试；真实桌面发送与回显仍待验收 |
+| 会话列表与打开线程 | 已实现并通过模拟/模拟器测试；桌面端的重命名、归档和取消归档现通过前台 `/api/changes` 轮询（不带 `idle=1`，20 秒超时）同步 |
+| 历史消息、重启与重新连接恢复 | 多批游标分页与可续传线程视图帧已按 v2.9.16 协议做模拟测试；视图读取和视图流最多等待 60 秒，失败时记录方法、路径、耗时、状态码及服务器错误文本或异常类型；真实长线程验收仍待完成 |
+| 发送消息、流式输出、停止 | 发送请求返回 HTTP 200 即视为已送达；桌面端延迟出现的回显按手机生成的消息 ID 匹配且永不重发；只有传输结果不明确的失败才回读。已有模拟测试；真实桌面发送与回显仍待验收 |
+| 记录条目：工具、搜索、模型切换、压缩、图片 | `commandExecution`/`fileChange` 卡片、`webSearch`、`modelChanged`、`contextCompaction`、已回答的 `userInputResponse`，以及本地/内联图片（带 `Authorization: Bearer` 拉取）已有模拟测试；未知的未来条目类型会被安全忽略；真实桌面渲染待验收 |
+| 队列：编辑、插队、删除、重排 | 已支持读取队列和追加排队消息；start/update/delete/reorder 需要完全控制，否则在发出任何请求前即被拒绝；目前仅有模拟测试 |
 | 审批命令执行和文件修改 | 仅支持部分审批类型；真实桌面审批闭环仍需验证 |
 | 运行中任务状态同步 | 已知不可靠，真实桌面与手机可能不一致 |
 | Agent / 模型选择 | 当前值与空状态处理已有测试；选择后改变桌面端下一次请求仍未完成 |
@@ -74,21 +76,23 @@ Codex++ 在桌面上管理会话和任务，但离开电脑后很难继续跟进
 | OpenTunnel、Cloudflare 等远程连接 | 已解析 `cf` 并按地址区分证书校验（公网用系统 CA，仅局域网/Tailnet 用 `fp`），模拟测试通过；真实设备验收待完成 |
 | UI 流畅度 | 仍慢于官方 OpenCode；缺少同设备对比基准 |
 
-当前最需要优先修复的是：**真实桌面发送消息失败、运行状态不同步、长会话历史缺失、Agent/模型选择不生效、真实设备验收和 UI 流畅度。**
+尚未包含：**每个打开的线程保持一条常驻 WebSocket**——目前每次读取视图只打开一次可续传 WebSocket 随后关闭，前台实时更新依赖 `/api/changes` 轮询。从手机创建的新会话也会沿用桌面端的默认标题，直到桌面端重命名后才会更新。详见 [STATUS.md](STATUS.md)。
+
+当前最需要优先处理的是：**第一轮修复（发送、条目渲染、长线程加载、标题/归档同步、队列）的真实设备验收，每线程常驻流，运行状态同步，Agent/模型选择，以及 UI 流畅度。**
 
 ## 下载测试 APK
 
 测试版 APK 发布在 [Releases](https://github.com/xenstar/codexpp-mobile/releases)：
 
-- 当前测试构建：[`v0.9.11-codexpp.1-beta`](https://github.com/xenstar/codexpp-mobile/releases/tag/v0.9.11-codexpp.1-beta)
-- 文件名：`CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk`
+- 当前已发布的测试构建：[`v0.9.11-codexpp.1-beta.2`](https://github.com/xenstar/codexpp-mobile/releases/tag/v0.9.11-codexpp.1-beta.2)
+- 文件名：`CodexPlusPlus-Android-0.9.11-codexpp.1-beta.2-debug.apk`
 - 要求：Android 13 或更高版本
 - 这是 **debug 签名测试包**，不是生产签名版本；已知问题见上方状态表
 
 连接手机后可用 ADB 安装：
 
 ```bash
-adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk
+adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-beta.2-debug.apk
 ```
 
 ## 从源码构建与测试

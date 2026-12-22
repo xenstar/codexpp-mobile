@@ -78,6 +78,7 @@ internal suspend fun codexPlusRequest(
     longPoll: Boolean = false,
     allowEmpty: Boolean = false,
 ): JsonElement {
+    val startedAt = System.nanoTime()
     val link = dependency(ServerLinkClient)
     val target = if (isConnectionProbe) server else link.route(server)
     val url = target.endpoint(path, query) ?: throw OpenCodeClientError(localized(R.string.server_error_invalid_url))
@@ -112,14 +113,27 @@ internal suspend fun codexPlusRequest(
                 connectionFailures = listOf(ConnectionFailureDetail(url, clientError, addresses)),
             )
         }
+        logCodexPlusFailure(method, path, elapsedMillis(startedAt), status = null, detail = localFailureDetail(error))
         throw clientError
     }
 
     // Callers (session effects) run on the main dispatcher and a thread view can be megabytes, so
     // decoding and parsing never happen there.
-    val root = withContext(Dispatchers.Default) { parseObject(response.body.decodeToString(), allowEmpty) }
+    val root = try {
+        withContext(Dispatchers.Default) { parseObject(response.body.decodeToString(), allowEmpty) }
+    } catch (error: IOException) {
+        logCodexPlusFailure(method, path, elapsedMillis(startedAt), response.code, localFailureDetail(error))
+        throw transportError(error, TransportFailure.of(error, url, ServerContact.shared))
+    }
     if (response.code !in 200..299) {
         val envelopeError = root?.string("error")
+        logCodexPlusFailure(
+            method,
+            path,
+            elapsedMillis(startedAt),
+            response.code,
+            safeRemoteMessage(envelopeError) ?: "http_${response.code}",
+        )
         throw codexPlusStatusError(
             status = response.code,
             retryAfter = response.headers["Retry-After"],
@@ -130,11 +144,19 @@ internal suspend fun codexPlusRequest(
     if (root == null || ok?.booleanOrNull != true) {
         val envelopeError = root?.string("error")
         if (envelopeError != null) {
+            logCodexPlusFailure(method, path, elapsedMillis(startedAt), response.code, safeRemoteMessage(envelopeError) ?: "rejected")
             throw OpenCodeClientError(
                 message = safeRemoteMessage(envelopeError) ?: "Codex++ rejected the request.",
                 statusCode = response.code.takeIf { it != 200 },
             )
         }
+        logCodexPlusFailure(
+            method,
+            path,
+            elapsedMillis(startedAt),
+            response.code,
+            if (root == null) "invalid_response" else "rejected_without_error",
+        )
         throw OpenCodeClientError("The server did not return a Codex++ response.", statusCode = response.code)
     }
     ServerContact.shared.heard(target.persistenceID, response.url)
@@ -160,7 +182,7 @@ private fun safeRemoteMessage(raw: String?): String? =
 private fun codexPlusStatusError(status: Int, retryAfter: String?, envelopeError: String?): OpenCodeClientError {
     val message = when (status) {
         401 -> localized(R.string.server_error_credentials_rejected)
-        403 -> "This phone's Codex++ pairing does not allow that action."
+        403 -> safeRemoteMessage(envelopeError) ?: "This phone's Codex++ pairing does not allow that action."
         400 -> safeRemoteMessage(envelopeError) ?: "Codex++ rejected the request."
         else -> "Codex++ returned HTTP $status."
     }
@@ -169,6 +191,86 @@ private fun codexPlusStatusError(status: Int, retryAfter: String?, envelopeError
         statusCode = status,
         retryAfter = OpenCodeClientError.retryAfter(retryAfter),
     )
+}
+
+private fun elapsedMillis(startedAt: Long): Long = ((System.nanoTime() - startedAt) / 1_000_000).coerceAtLeast(0)
+
+/** Local exception class chain only: exception messages and addresses never enter the log. */
+private fun localFailureDetail(error: Throwable): String = buildList {
+    var current: Throwable? = error
+    var depth = 0
+    while (current != null && depth < 4) {
+        add(current::class.java.simpleName.ifEmpty { "Throwable" })
+        val cause = current.cause
+        current = if (cause === current) null else cause
+        depth += 1
+    }
+}.joinToString("<-")
+
+/**
+ * Structured failure diagnostics for a Codex++ call. The path is stripped of any query string so
+ * pairing tokens and image paths are never logged; detail is the bounded server error text or the
+ * local exception class chain.
+ */
+private fun logCodexPlusFailure(method: String, path: String, elapsedMs: Long, status: Int?, detail: String?) {
+    val cleanPath = path.substringBefore('?')
+    val cleanDetail = safeRemoteMessage(detail) ?: "-"
+    AppLog.network.notice {
+        "codex++ request failed: method=$method path=$cleanPath elapsedMs=$elapsedMs status=${status ?: "-"} detail=$cleanDetail"
+    }
+}
+
+/**
+ * An authenticated raw-bytes GET against the Codex++ desktop, used for thread images served by
+ * `GET /api/threads/{id}/image?path=...`. Bearer auth comes from [ServerLinkClient.route] and the
+ * response is capped so one attachment cannot exhaust phone memory.
+ */
+internal suspend fun codexPlusBytes(
+    server: OpenCodeServer,
+    path: String,
+    query: List<Pair<String, String>> = emptyList(),
+    timeout: Duration = 60.seconds,
+    maxBytes: Long = 25L * 1024 * 1024,
+): ByteArray {
+    val startedAt = System.nanoTime()
+    val link = dependency(ServerLinkClient)
+    val target = link.route(server)
+    val url = target.endpoint(path, query) ?: throw OpenCodeClientError(localized(R.string.server_error_invalid_url))
+    val builder = Request.Builder().url(url).get().header("Accept", "image/*,*/*;q=0.8")
+    target.authorize(builder)
+    val transport = dependency(OpenCodeTransport)
+    val response = try {
+        transport.request
+            .withCodexPlusPin(target)
+            .withTimeout(timeout, followsRedirects = false)
+            .newCall(builder.build())
+            .awaitResponse()
+    } catch (error: IOException) {
+        logCodexPlusFailure("GET", path, elapsedMillis(startedAt), null, localFailureDetail(error))
+        throw transportError(error, TransportFailure.of(error, url, ServerContact.shared))
+    }
+    if (response.code !in 200..299) {
+        val envelope = withContext(Dispatchers.Default) {
+            runCatching { parseObject(response.body.decodeToString(), allowEmpty = false) }.getOrNull()
+        }
+        val envelopeError = envelope?.string("error")
+        logCodexPlusFailure(
+            "GET",
+            path,
+            elapsedMillis(startedAt),
+            response.code,
+            safeRemoteMessage(envelopeError) ?: "http_${response.code}",
+        )
+        throw codexPlusStatusError(response.code, response.headers["Retry-After"], envelopeError)
+    }
+    val bytes = response.body
+    if (bytes.size.toLong() > maxBytes) {
+        logCodexPlusFailure("GET", path, elapsedMillis(startedAt), response.code, "image_too_large")
+        throw OpenCodeClientError("The Codex++ image is too large to load on this phone.")
+    }
+    ServerContact.shared.heard(target.persistenceID, response.url)
+    link.noteAnswer(target.persistenceID)
+    return bytes
 }
 
 /**
@@ -260,7 +362,7 @@ internal suspend fun readCodexPlusThreadFrame(
     server: OpenCodeServer,
     sessionID: String,
     baseline: CodexPlusThreadSync.Baseline?,
-    timeout: Duration = 10.seconds,
+    timeout: Duration = 60.seconds,
 ): CodexPlusThreadStreamOutcome {
     val link = dependency(ServerLinkClient)
     val target = link.route(server)

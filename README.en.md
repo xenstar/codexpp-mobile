@@ -61,9 +61,11 @@ This summary is based on existing unit tests, mock servers, emulator checks, and
 | Capability | Current state |
 | --- | --- |
 | Pairing, manual server entry, connection | Implemented and exercised in mock/emulator paths; full real-device matrix is incomplete |
-| Thread list and opening a thread | Implemented and covered by mock/emulator tests |
-| History, restart, reconnect recovery | Multi-batch cursor paging and resumable thread-view frames are mock-tested against the v2.9.16 protocol; real long-thread validation is still pending |
-| Sending, streaming, stop | Delayed read-back with trimmed comparison and no automatic replay are mock-tested; real desktop send/echo validation is still pending |
+| Thread list and opening a thread | Implemented and covered by mock/emulator tests; desktop rename, archive, and unarchive now sync through the foreground `/api/changes` poll (no `idle=1`, 20 s timeout) |
+| History, restart, reconnect recovery | Multi-batch cursor paging and resumable thread-view frames are mock-tested against the v2.9.16 protocol; view reads and streams wait up to 60 s and failures log method, path, duration, status, and server error text or exception type; real long-thread validation is still pending |
+| Sending, streaming, stop | HTTP 200 from the send request counts as delivery immediately; a delayed desktop echo is matched to the phone's message id and never replayed; only ambiguous transport failures read back. Mock-tested; real desktop send/echo validation is still pending |
+| Transcript items: tools, search, model change, compaction, images | `commandExecution`/`fileChange` cards, `webSearch`, `modelChanged`, `contextCompaction`, answered `userInputResponse`, and local/inline images (fetched with `Authorization: Bearer`) are mock-tested; unknown future item types are ignored; real desktop rendering is pending |
+| Queue: edit, steer, delete, reorder | Reading the queue and adding a queued message work; start/update/delete/reorder require full control and are refused before any request otherwise; mock-tested only |
 | Command and file-change approvals | Limited approval types only; live desktop round-trip still needs verification |
 | Running task state sync | Known unreliable; phone and desktop can disagree |
 | Agent / model selection | Display and empty-state handling are tested; changing the desktop's next request is still unfinished |
@@ -74,21 +76,23 @@ This summary is based on existing unit tests, mock servers, emulator checks, and
 | OpenTunnel, Cloudflare remote access | Pairing `cf` parsing and per-address TLS policy (system CA for public hosts, `fp` only for LAN/tailnet) are implemented and mock-tested; real-device validation is pending |
 | UI smoothness | Still slower than the official OpenCode app; no matching on-device benchmark yet |
 
-The immediate priorities are: **real desktop message sending, running-state sync, complete long-thread history, working agent/model selection, real-device acceptance, and UI smoothness.**
+Not included yet: **a persistent WebSocket per open thread** — each view read opens a resumable WebSocket once and closes, and live updates rely on the foreground `/api/changes` poll. A session created from the phone also keeps the desktop's default title until the desktop renames it. See [STATUS.en.md](STATUS.en.md).
+
+The immediate priorities are: **real-device validation of the round-1 fixes (sending, item rendering, long-thread loading, title/archive sync, queue), a persistent per-thread stream, running-state sync, agent/model selection, and UI smoothness.**
 
 ## Download the test APK
 
 Test builds are published under [Releases](https://github.com/xenstar/codexpp-mobile/releases):
 
-- Current test build: [`v0.9.11-codexpp.1-beta`](https://github.com/xenstar/codexpp-mobile/releases/tag/v0.9.11-codexpp.1-beta)
-- File: `CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk`
+- Current published test build: [`v0.9.11-codexpp.1-beta.2`](https://github.com/xenstar/codexpp-mobile/releases/tag/v0.9.11-codexpp.1-beta.2)
+- File: `CodexPlusPlus-Android-0.9.11-codexpp.1-beta.2-debug.apk`
 - Requirement: Android 13 or newer
 - This is a **debug-signed test build**, not a production-signed release; see the known issues above
 
 Install with ADB:
 
 ```bash
-adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-debug.apk
+adb install -r CodexPlusPlus-Android-0.9.11-codexpp.1-beta.2-debug.apk
 ```
 
 ## Build and test from source

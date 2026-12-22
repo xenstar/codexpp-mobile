@@ -717,7 +717,21 @@ private fun OpenCodeClient.withCodexPlus(): OpenCodeClient = copy(
         }
     },
     pendingInputs = { server, sessionID ->
-        if (server.isCodexPlus) emptyList() else pendingInputs(server, sessionID)
+        if (server.isCodexPlus) CodexPlusAdapter.pendingInputs(server, sessionID) else pendingInputs(server, sessionID)
+    },
+    setPendingInputDelivery = { server, sessionID, inputID, delivery ->
+        if (server.isCodexPlus) {
+            CodexPlusAdapter.setPendingInputDelivery(server, sessionID, inputID, delivery)
+        } else {
+            setPendingInputDelivery(server, sessionID, inputID, delivery)
+        }
+    },
+    cancelPendingInput = { server, sessionID, inputID ->
+        if (server.isCodexPlus) {
+            CodexPlusAdapter.cancelPendingInput(server, sessionID, inputID)
+        } else {
+            cancelPendingInput(server, sessionID, inputID)
+        }
     },
     serverCapabilities = { server ->
         if (server.isCodexPlus) OpenCodeServerCapabilities.empty else serverCapabilities(server)

@@ -62,7 +62,9 @@ object OpenCodeMediaReference {
 /**
  * An image in a user message or tool result: inline [data], a `media:<hash>` reference
  * ([mediaHash], loaded through media's `MediaReferenceClient`), or the server's unavailable
- * placeholder ([isUnavailable]).
+ * placeholder ([isUnavailable]). Codex++ image attachments carry the thread id and local
+ * [codexPlusPath] of the desktop file the phone fetches through the authenticated
+ * `GET /api/threads/{id}/image?path=...` route.
  */
 @Serializable
 class OpenCodeImageAttachment(
@@ -75,6 +77,8 @@ class OpenCodeImageAttachment(
     val pixelWidth: Int? = null,
     val pixelHeight: Int? = null,
     val isUnavailable: Boolean = false,
+    val codexPlusThreadID: String? = null,
+    val codexPlusPath: String? = null,
 ) {
     val aspectRatio: Double?
         get() {
@@ -92,6 +96,7 @@ class OpenCodeImageAttachment(
         if (other.id != id || other.isUnavailable != isUnavailable || other.mediaHash != mediaHash) return false
         if (other.byteCount != byteCount || other.pixelWidth != pixelWidth || other.pixelHeight != pixelHeight) return false
         if (other.name != name || other.mime != mime) return false
+        if (other.codexPlusThreadID != codexPlusThreadID || other.codexPlusPath != codexPlusPath) return false
         if (other.data === data) return true
         if (other.data.size != data.size) return false
         if (data.size < 512) return other.data.contentEquals(data)
@@ -100,7 +105,8 @@ class OpenCodeImageAttachment(
 
     override fun hashCode(): Int = 31 * id.hashCode() + data.contentHashCode()
     override fun toString(): String = "OpenCodeImageAttachment(id=$id, ${data.size} bytes" +
-        (mediaHash?.let { ", media ${it.take(12)}" } ?: "") + (if (isUnavailable) ", unavailable" else "") + ")"
+        (mediaHash?.let { ", media ${it.take(12)}" } ?: "") + (if (isUnavailable) ", unavailable" else "") +
+        (if (codexPlusPath != null) ", remote" else "") + ")"
 }
 
 /** Inline prompt media: re-encoded images, or a PDF the selected model reads natively. */

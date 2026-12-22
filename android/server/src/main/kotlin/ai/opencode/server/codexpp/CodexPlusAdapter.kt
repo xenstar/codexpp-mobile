@@ -23,6 +23,7 @@ import ai.opencode.server.model.OpenCodeModel
 import ai.opencode.server.model.OpenCodeModelCatalog
 import ai.opencode.server.model.OpenCodeModelRef
 import ai.opencode.server.model.OpenCodeOutgoingAttachment
+import ai.opencode.server.model.OpenCodePendingInput
 import ai.opencode.server.model.OpenCodePendingRequests
 import ai.opencode.server.model.OpenCodePermissionReply
 import ai.opencode.server.model.OpenCodePermissionRequest
@@ -149,6 +150,38 @@ object CodexPlusAdapter {
     private fun aliasedID(key: String?, rawID: String): String {
         if (key == null) return rawID
         return synchronized(promptAliasLock) { promptAliases["$key|$rawID"] } ?: rawID
+    }
+
+    /** A prompt the desktop accepted with HTTP 200 whose recorded user item has not been seen yet. */
+    private data class PendingPromptAlias(val text: String, val phoneID: String)
+
+    /**
+     * HTTP 200 means the prompt was delivered even though the desktop's user item can show up
+     * later. Remember the phone's id and text so the first matching new echo is renamed to the
+     * phone's id without polling the thread after the send.
+     */
+    private val pendingPromptAliases = ConcurrentHashMap<String, ArrayDeque<PendingPromptAlias>>()
+    private val pendingPromptLock = Any()
+
+    private fun rememberPendingPromptAlias(key: String, text: String, phoneID: String) {
+        synchronized(pendingPromptLock) {
+            val queue = pendingPromptAliases.getOrPut(key) { ArrayDeque() }
+            queue.addLast(PendingPromptAlias(text.trim(), phoneID))
+            while (queue.size > PENDING_PROMPT_ALIAS_LIMIT) queue.removeFirst()
+        }
+    }
+
+    private fun consumePendingPromptAlias(key: String, rawID: String, text: String): String? {
+        val normalized = text.trim()
+        synchronized(pendingPromptLock) {
+            val queue = pendingPromptAliases[key] ?: return null
+            val index = queue.indexOfFirst { it.text == normalized }
+            if (index < 0) return null
+            val match = queue.removeAt(index)
+            if (queue.isEmpty()) pendingPromptAliases.remove(key)
+            rememberPromptAlias(key, rawID, match.phoneID)
+            return match.phoneID
+        }
     }
 
     /** The last thread-list projection, used to fill fields the thread view does not carry. */
@@ -409,6 +442,7 @@ object CodexPlusAdapter {
             method = "GET",
             path = "/api/threads/$sessionID/earlier",
             query = query,
+            timeout = 60.seconds,
         ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ history page.")
         val turns = data.arrayField("turns").mapIndexedNotNull { index, element -> parseTurn(element, index) }
         if (turns.isEmpty()) return OpenCodeTranscriptPage(emptyList(), null)
@@ -656,8 +690,7 @@ object CodexPlusAdapter {
             // Non-Full pairings may only add to the desktop queue (POST /api/threads/{id}/queue).
             enqueueText(server, sessionID, text)
         } else {
-            val recorded = sendTextConfirmed(server, sessionID, text)
-            rememberPromptAlias(sessionKey(server, sessionID), recorded, messageID)
+            sendTextConfirmed(server, sessionID, text, messageID)
         }
     }
 
@@ -669,7 +702,7 @@ object CodexPlusAdapter {
     ): String {
         requireRole(server, "message")
         if (delivery == OpenCodeDelivery.Queue) return enqueueText(server, sessionID, text)
-        return sendTextConfirmed(server, sessionID, text)
+        return sendTextConfirmed(server, sessionID, text, phoneMessageID = null)
     }
 
     /**
@@ -904,17 +937,28 @@ object CodexPlusAdapter {
         )
 
     /**
-     * Posts one delivered prompt after recording the user items already in the thread. Codex++
-     * takes text alone, so an ambiguous POST cannot be replayed by ID: a matching new user item
-     * confirms the send, and any other unresolved outcome fails closed (409) so no retry can
-     * submit the same prompt twice. Reports the id of the user item the desktop recorded.
+     * Posts one prompt after recording the user items already in the thread. Codex++ answers
+     * HTTP 200 only after the desktop accepted `turn/start` or `turn/steer`, so a 200 is
+     * delivery: no read-back is needed and the desktop echo is renamed later through a pending
+     * alias. Only an ambiguous transport failure (the POST may have reached the desktop) reads
+     * the thread back; a matching new user item confirms it, and any other unresolved outcome
+     * fails closed (409) so no retry can submit the same prompt twice. Reports the id the
+     * transcript will show for the prompt: the phone's own id when known, otherwise a generated
+     * local id (or the desktop item id after an ambiguous read-back).
      */
-    private suspend fun sendTextConfirmed(server: OpenCodeServer, sessionID: String, text: String): String {
+    private suspend fun sendTextConfirmed(
+        server: OpenCodeServer,
+        sessionID: String,
+        text: String,
+        phoneMessageID: String?,
+    ): String {
         // A failed snapshot happens before any POST: the prompt was never sent.
         val key = sessionKey(server, sessionID)
         val previousIDs = userMessageIDs(readThreadSnapshot(server, sessionID), key)
+        var delivered = false
         try {
             sendText(server, sessionID, text)
+            delivered = true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: OpenCodeClientError) {
@@ -922,8 +966,15 @@ object CodexPlusAdapter {
             // is safe. Only an ambiguous outcome needs the read-back below.
             if (!error.mayHaveReachedServer) throw error
         }
-        // A 200 means the desktop accepted the prompt, but its user item can become visible a few
-        // hundred milliseconds later. Poll only the read side. The POST is never replayed.
+        if (delivered) {
+            // HTTP 200 is delivery. The desktop's user item may become visible later; the pending
+            // alias renames its first matching echo to the phone's id without blocking the send.
+            val phoneID = phoneMessageID?.takeIf { it.isNotBlank() } ?: "codexpp-${UUID.randomUUID()}"
+            rememberPendingPromptAlias(key, text, phoneID)
+            return phoneID
+        }
+        // Ambiguous transport failure: the POST may have been applied. Poll only the read side;
+        // the POST is never replayed.
         repeat(PROMPT_CONFIRMATION_POLLS) { poll ->
             val view = try {
                 // A plain GET is enough to confirm arrival. Reusing the stream read here would
@@ -938,7 +989,11 @@ object CodexPlusAdapter {
             // whose response was lost. The POST itself is never replayed, so an identical prompt
             // written concurrently on the desktop can at worst be attributed to this send; it is
             // never duplicated by this client.
-            findNewUserMessageID(view, text, previousIDs, key)?.let { return it }
+            findNewUserMessageID(view, text, previousIDs, key)?.let { found ->
+                if (phoneMessageID == null || found == phoneMessageID) return found
+                rememberPromptAlias(key, found, phoneMessageID)
+                return phoneMessageID
+            }
             if (poll + 1 < PROMPT_CONFIRMATION_POLLS) delay(PROMPT_CONFIRMATION_DELAY)
         }
         throw promptSendUnconfirmed()
@@ -946,7 +1001,7 @@ object CodexPlusAdapter {
 
     /** A read-only thread view for confirmation; never touches the stream baseline. */
     private suspend fun readThreadSnapshot(server: OpenCodeServer, sessionID: String): ThreadView {
-        val data = codexPlusRequest(server, "GET", "/api/threads/$sessionID") as? JsonObject
+        val data = codexPlusRequest(server, "GET", "/api/threads/$sessionID", timeout = 60.seconds) as? JsonObject
             ?: throw OpenCodeClientError("The server returned an invalid Codex++ thread view.")
         return parseThreadView(data, sessionID)
     }
@@ -998,6 +1053,99 @@ object CodexPlusAdapter {
         requireRole(server, "message")
         codexPlusRequest(server, "POST", "/api/threads/$sessionID/interrupt", timeout = 20.seconds)
         return true
+    }
+
+    /** The desktop queue rows; queued rows are all plain queued text. */
+    suspend fun pendingInputs(server: OpenCodeServer, sessionID: String): List<OpenCodePendingInput> {
+        val data = codexPlusRequest(
+            server = server,
+            method = "GET",
+            path = "/api/threads/$sessionID/queue",
+            timeout = 30.seconds,
+        ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ queue response.")
+        return data.arrayField("items").mapNotNull { element ->
+            val item = element as? JsonObject ?: return@mapNotNull null
+            val id = item.fieldString("id")?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            OpenCodePendingInput(
+                id = id,
+                text = item.fieldString("text").orEmpty(),
+                delivery = OpenCodeDelivery.Queue,
+            )
+        }
+    }
+
+    suspend fun cancelPendingInput(server: OpenCodeServer, sessionID: String, inputID: String) {
+        queueMutation(server, sessionID, "delete", id = inputID)
+    }
+
+    suspend fun setPendingInputDelivery(
+        server: OpenCodeServer,
+        sessionID: String,
+        inputID: String,
+        delivery: OpenCodeDelivery,
+    ) {
+        // The desktop queue has no per-row delivery flag: every row is already queued, so only
+        // "start it now" (steer) changes anything, and that is a full-control operation.
+        if (delivery == OpenCodeDelivery.Queue) return
+        queueMutation(server, sessionID, "start", id = inputID)
+    }
+
+    /**
+     * Mutates one row of the desktop queue through `POST /api/threads/{id}/queue`. Desktop
+     * permissions only allow `add` for message pairings; `start`, `update`, `delete` and
+     * `reorder` need full control, so they are refused here before any request is sent.
+     */
+    suspend fun queueMutation(
+        server: OpenCodeServer,
+        sessionID: String,
+        action: String,
+        id: String? = null,
+        text: String? = null,
+        ids: List<String>? = null,
+    ): JsonObject {
+        if (action !in QUEUE_ACTIONS) throw codexPlusUnsupported("This Codex++ queue operation is not supported on Android.")
+        if (action == "add") {
+            requireRole(server, "message")
+        } else {
+            requireFullControl(server)
+        }
+        val body = buildMap<String, JsonElement> {
+            put("action", JsonPrimitive(action))
+            when (action) {
+                "add" -> put("text", JsonPrimitive(text.orEmpty()))
+                "update" -> {
+                    put("id", JsonPrimitive(id.orEmpty()))
+                    put("text", JsonPrimitive(text.orEmpty()))
+                }
+                "delete", "start" -> put("id", JsonPrimitive(id.orEmpty()))
+                "reorder" -> put("ids", JsonArray((ids ?: emptyList()).map { JsonPrimitive(it) }))
+            }
+        }
+        return codexPlusRequest(
+            server = server,
+            method = "POST",
+            path = "/api/threads/$sessionID/queue",
+            body = JsonObject(body),
+            timeout = 30.seconds,
+        ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ queue response.")
+    }
+
+    /**
+     * Fetches one image a thread's messages reference, through the documented authenticated route
+     * `GET /api/threads/{id}/image?path=...` (Bearer auth, no token in the URL). Throws
+     * [OpenCodeClientError] with the HTTP status on failure so the media layer can tell a missing
+     * image (404/400) from a transient failure.
+     */
+    suspend fun loadThreadImage(server: OpenCodeServer, sessionID: String, path: String): ByteArray {
+        if (sessionID.isBlank() || path.isBlank()) {
+            throw OpenCodeClientError("This Codex++ image reference is incomplete.", statusCode = 404)
+        }
+        return codexPlusBytes(
+            server = server,
+            path = "/api/threads/$sessionID/image",
+            query = listOf("path" to path),
+            timeout = 60.seconds,
+        )
     }
 
     /**
@@ -1080,14 +1228,16 @@ object CodexPlusAdapter {
             }
             val query = buildList {
                 cursor?.let { add("since" to it) }
-                add("idle" to "1")
             }
+            // Foreground poll: no `idle=1`, so the desktop holds the request for its normal
+            // window (~14s). The 20s client timeout covers that hold; the background idle
+            // variant (40s server hold) is reserved for a future background worker.
             val data = codexPlusRequest(
                 server = server,
                 method = "GET",
                 path = "/api/changes",
                 query = query,
-                timeout = 50.seconds,
+                timeout = 20.seconds,
                 longPoll = true,
             ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ change response.")
             val nextCursor = data.fieldString("cursor") ?: cursor
@@ -1148,9 +1298,18 @@ object CodexPlusAdapter {
         if (server.codexPlusAllows(role)) return
         val message = when (role) {
             "message" -> "This Codex++ pairing only allows viewing conversations."
-            else -> "This Codex++ pairing cannot change these conversation settings."
+            else -> "This Codex++ pairing does not have full control for this action. Switch this phone to full control in Codex++ and try again."
         }
         throw OpenCodeClientError(message = message, statusCode = 403)
+    }
+
+    private fun requireFullControl(server: OpenCodeServer) {
+        if (server.codexPlusAllows("full")) return
+        throw OpenCodeClientError(
+            message = "Changing the desktop queue (start, edit, delete, reorder) requires full control. " +
+                "Switch this phone to full control in Codex++, or only add new queued messages.",
+            statusCode = 403,
+        )
     }
 
     private suspend fun requestThreadPage(
@@ -1258,6 +1417,7 @@ object CodexPlusAdapter {
             "GET",
             "/api/threads/$sessionID",
             query = listOf("viewer" to "1", "sync" to "1"),
+            timeout = 60.seconds,
         ) as? JsonObject ?: throw OpenCodeClientError("The server returned an invalid Codex++ thread view.")
         val seeded = CodexPlusThreadSync.baselineFromView(data, sessionID)
         AppLog.network.info {
@@ -1388,31 +1548,27 @@ object CodexPlusAdapter {
     private fun transcriptItems(turn: CodexTurn, only: Pair<Int, JsonObject>? = null, key: String? = null): List<OpenCodeTranscriptItem> {
         val items = mutableListOf<OpenCodeTranscriptItem>()
         val entries = if (only != null) listOf(only) else turn.items.withIndex().map { it.index to it.value }
+        val threadID = key?.substringAfterLast('|')?.takeIf { it.isNotEmpty() }
         for ((index, raw) in entries) {
+            val rawID = raw.fieldString("id")?.takeIf { it.isNotEmpty() } ?: "${turn.id}:item:$index"
+            val type = raw.fieldString("type")
+            if (key != null && type in USER_MESSAGE_TYPES && aliasedID(key, rawID) == rawID) {
+                // A 200-accepted prompt's echo may appear on any later transcript read; rename it
+                // to the phone's own id so the optimistic bubble and its echo stay one row.
+                consumePendingPromptAlias(key, rawID, raw.fieldString("text") ?: userText(raw))
+            }
             val id = itemID(turn, index, raw, key)
-            when (raw.fieldString("type")) {
+            when (type) {
                 "userMessage", "steeringUserMessage" -> {
                     items += OpenCodeTranscriptItem.UserText(id, userText(raw))
-                    val attachments = raw.arrayField("attachments")
-                    val images = attachments.mapIndexedNotNull { imageIndex, element ->
-                        val attachment = element as? JsonObject ?: return@mapIndexedNotNull null
-                        if (attachment.fieldString("kind") != "image" && attachment.fieldString("type") != "image" && attachment.fieldString("type") != "localImage") {
-                            return@mapIndexedNotNull null
-                        }
-                        OpenCodeImageAttachment(
-                            id = "$id:image:$imageIndex",
-                            name = attachment.fieldString("name") ?: attachment.fieldString("path")?.substringAfterLast('/'),
-                            mime = attachment.fieldString("mime") ?: "image/*",
-                            isUnavailable = true,
-                        )
+                    val attachments = userAttachments(raw)
+                    val images = attachments.mapIndexedNotNull { imageIndex, attachment ->
+                        imageAttachment(id, imageIndex, attachment, threadID)
                     }
-                    val files = attachments.mapIndexedNotNull { fileIndex, element ->
-                        val attachment = element as? JsonObject ?: return@mapIndexedNotNull null
-                        if (attachment.fieldString("kind") == "image" || attachment.fieldString("type") == "image") {
-                            return@mapIndexedNotNull null
-                        }
-                        val path = attachment.fieldString("path")
-                        val name = attachment.fieldString("name") ?: path?.substringAfterLast('/') ?: "Attachment"
+                    val files = attachments.mapIndexedNotNull { fileIndex, attachment ->
+                        if (attachmentImageKind(attachment) != null) return@mapIndexedNotNull null
+                        val path = attachment.fieldString("path") ?: attachment.fieldString("fsPath")
+                        val name = attachment.fieldString("name") ?: attachment.fieldString("label") ?: path?.let(::fileName) ?: "Attachment"
                         OpenCodeTranscriptFile(
                             id = "$id:file:$fileIndex",
                             name = name,
@@ -1447,6 +1603,20 @@ object CodexPlusAdapter {
                 }
                 "commandExecution" -> items += OpenCodeTranscriptItem.Tool(id, commandTool(id, raw))
                 "fileChange" -> items += OpenCodeTranscriptItem.Tool(id, fileChangeTool(id, raw))
+                "webSearch" -> items += OpenCodeTranscriptItem.Tool(id, webSearchTool(id, raw))
+                "modelChanged" -> {
+                    val toModel = raw.fieldString("toModel")?.trimmedWhitespace()?.ifEmpty { null }
+                    val model = parseModelRef(toModel)
+                    items += if (model != null) {
+                        OpenCodeTranscriptItem.ModelSwitch(id = id, model = model, previous = null, name = toModel)
+                    } else {
+                        OpenCodeTranscriptItem.Info(id, "Model changed")
+                    }
+                }
+                "contextCompaction" -> items += OpenCodeTranscriptItem.Compaction(id)
+                "userInputResponse" -> if (answeredQuestion(raw)) {
+                    items += OpenCodeTranscriptItem.Info(id, "Answered a question")
+                }
                 else -> Unit
             }
         }
@@ -1458,6 +1628,169 @@ object CodexPlusAdapter {
         }
         return items
     }
+
+    private fun webSearchTool(id: String, raw: JsonObject): OpenCodeToolCall {
+        val query = raw.fieldString("query").orEmpty()
+        return OpenCodeToolCall(
+            callID = raw.fieldString("id") ?: "$id:call",
+            name = "web_search",
+            status = OpenCodeToolCall.Status.Completed,
+            input = OpenCodeJSONValue.Object(mapOf("query" to OpenCodeJSONValue.Str(query))),
+            output = emptyList(),
+            metadata = emptyMap(),
+        )
+    }
+
+    /** Mirrors the desktop's `answeredQuestion`: `completed` when present, else non-empty or absent answers. */
+    private fun answeredQuestion(raw: JsonObject): Boolean {
+        val completed = raw["completed"] as? JsonPrimitive
+        if (completed != null && completed !is JsonNull) {
+            completed.booleanOrNull?.let { return it }
+        }
+        val answers = raw["answers"]
+        if (answers == null || answers is JsonNull) return true
+        return when (answers) {
+            is JsonObject -> answers.isNotEmpty()
+            is JsonArray -> answers.isNotEmpty()
+            is JsonPrimitive -> answers.contentOrNull?.isNotEmpty() == true
+            else -> true
+        }
+    }
+
+    /**
+     * The attachment cards of a user message: its stored `attachments` plus the `localImage`,
+     * `image` and `mention` input parts the desktop lists separately (same merge as its view).
+     */
+    private fun userAttachments(raw: JsonObject): List<JsonObject> {
+        val attachments = raw.arrayField("attachments").mapNotNull { it as? JsonObject }.toMutableList()
+        val parts = ((raw["content"] ?: raw["input"]) as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+        for (part in parts) {
+            val mapped: JsonObject = when (part.fieldString("type")) {
+                "localImage" -> {
+                    val path = part.fieldString("path") ?: continue
+                    JsonObject(
+                        mapOf(
+                            "kind" to JsonPrimitive("image"),
+                            "path" to JsonPrimitive(path),
+                            "name" to JsonPrimitive(part.fieldString("name") ?: fileName(path)),
+                        ),
+                    )
+                }
+                "image" -> {
+                    val url = part.fieldString("url") ?: part.fieldString("imageUrl") ?: continue
+                    JsonObject(mapOf("kind" to JsonPrimitive("image"), "url" to JsonPrimitive(url)))
+                }
+                "mention" -> {
+                    val path = part.fieldString("path") ?: continue
+                    JsonObject(
+                        mapOf(
+                            "kind" to JsonPrimitive("file"),
+                            "path" to JsonPrimitive(path),
+                            "name" to JsonPrimitive(part.fieldString("name") ?: fileName(path)),
+                        ),
+                    )
+                }
+                else -> continue
+            }
+            val partPath = mapped.fieldString("path")
+            val partUrl = mapped.fieldString("url")
+            val existing = attachments.indexOfFirst { card ->
+                if (partPath != null) {
+                    val wanted = normalizeAttachmentPath(partPath)
+                    listOfNotNull(card.fieldString("path"), card.fieldString("fsPath"))
+                        .any { normalizeAttachmentPath(it) == wanted }
+                } else {
+                    partUrl != null && (card.fieldString("url") ?: card.fieldString("imageUrl")) == partUrl
+                }
+            }
+            if (existing >= 0) {
+                if (mapped.fieldString("kind") == "image" && attachments[existing].fieldString("kind") != "image") {
+                    attachments[existing] = JsonObject(attachments[existing] + ("kind" to JsonPrimitive("image")))
+                }
+            } else {
+                attachments += mapped
+            }
+        }
+        return attachments
+    }
+
+    /** "image" for an image attachment card, null for a file or anything else. */
+    private fun attachmentImageKind(attachment: JsonObject): String? {
+        val declared = attachment.fieldString("kind") ?: attachment.fieldString("type")
+        return when {
+            declared == "image" || declared == "localImage" -> "image"
+            declared != null && declared != "file" && declared != "mention" -> null
+            attachment.boolField("isImageAttachment") == true -> "image"
+            declared == null && looksLikeImagePath(attachment.fieldString("path") ?: attachment.fieldString("fsPath")) -> "image"
+            else -> null
+        }
+    }
+
+    private fun imageAttachment(id: String, imageIndex: Int, attachment: JsonObject, threadID: String?): OpenCodeImageAttachment? {
+        if (attachmentImageKind(attachment) == null) return null
+        val path = attachment.fieldString("path")?.takeIf { it.isNotBlank() }
+            ?: attachment.fieldString("fsPath")?.takeIf { it.isNotBlank() }
+        val url = attachment.fieldString("url") ?: attachment.fieldString("imageUrl") ?: attachment.fieldString("imageURL")
+        val name = attachment.fieldString("name") ?: attachment.fieldString("label") ?: path?.let(::fileName)
+        val mime = attachment.fieldString("mime")
+        val inline = url?.let(::decodeDataUrlImage)
+        return when {
+            path != null && threadID != null -> OpenCodeImageAttachment(
+                id = "$id:image:$imageIndex",
+                name = name,
+                mime = mime ?: mimeFromName(name ?: path),
+                isUnavailable = false,
+                codexPlusThreadID = threadID,
+                codexPlusPath = path,
+            )
+            inline != null -> OpenCodeImageAttachment(
+                id = "$id:image:$imageIndex",
+                data = inline.first,
+                name = name,
+                mime = mime ?: inline.second,
+                byteCount = inline.first.size.toLong(),
+            )
+            else -> OpenCodeImageAttachment(
+                id = "$id:image:$imageIndex",
+                name = name,
+                mime = mime ?: "image/*",
+                isUnavailable = true,
+            )
+        }
+    }
+
+    private fun decodeDataUrlImage(url: String): Pair<ByteArray, String>? {
+        if (!url.startsWith("data:", ignoreCase = true)) return null
+        val comma = url.indexOf(',')
+        if (comma < 0) return null
+        val header = url.substring(5, comma)
+        if (!header.contains(";base64", ignoreCase = true)) return null
+        val mime = header.substringBefore(';').trim().ifEmpty { "image/*" }
+        return try {
+            Base64.getMimeDecoder().decode(url.substring(comma + 1).trim()) to mime
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    private fun normalizeAttachmentPath(path: String): String = path.trim().replace('\\', '/')
+
+    private fun fileName(path: String): String =
+        path.substringAfterLast('/').substringAfterLast('\\').ifEmpty { path }
+
+    private fun mimeFromName(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "gif" -> "image/gif"
+        "webp" -> "image/webp"
+        "bmp" -> "image/bmp"
+        "heic", "heif" -> "image/heic"
+        "avif" -> "image/avif"
+        else -> "image/*"
+    }
+
+    private fun looksLikeImagePath(path: String?): Boolean =
+        !path.isNullOrBlank() && mimeFromName(path) != "image/*"
 
     private fun userText(raw: JsonObject): String {
         raw.fieldString("text")?.let { return it }
@@ -1627,8 +1960,10 @@ object CodexPlusAdapter {
     private const val HISTORY_FEED_LIMIT = 3
     private const val HISTORY_ITEM_BUDGET = 40
     private const val PROMPT_ALIAS_LIMIT = 512
+    private const val PENDING_PROMPT_ALIAS_LIMIT = 64
     private const val PROMPT_CONFIRMATION_POLLS = 21
     private val PROMPT_CONFIRMATION_DELAY = 200.milliseconds
+    private val QUEUE_ACTIONS = setOf("add", "update", "delete", "start", "reorder")
 }
 
 private fun JsonObject.fieldString(name: String): String? =

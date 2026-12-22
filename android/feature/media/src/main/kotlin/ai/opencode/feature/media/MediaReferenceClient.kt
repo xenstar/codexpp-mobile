@@ -11,6 +11,7 @@ import ai.opencode.core.ui.OpenCodeTheme
 import ai.opencode.core.ui.SFSymbol
 import ai.opencode.server.OpenCodeClientError
 import ai.opencode.server.OpenCodeServer
+import ai.opencode.server.codexpp.CodexPlusAdapter
 import ai.opencode.server.live.MediaReferenceFetch
 import ai.opencode.server.model.OpenCodeImageAttachment
 import ai.opencode.server.model.OpenCodeMediaReference
@@ -558,6 +559,26 @@ object MediaReferenceResolver {
     suspend fun loadImage(server: OpenCodeServer?, attachment: OpenCodeImageAttachment): MediaImageResult {
         if (attachment.isUnavailable) return MediaImageResult.Failure(MediaAttachmentFailure.Unavailable)
         thumbnail(attachment)?.let { return MediaImageResult.Success(it) }
+        if (server != null && server.isCodexPlus) {
+            val threadID = attachment.codexPlusThreadID
+            val path = attachment.codexPlusPath
+            if (threadID != null && path != null) {
+                // Codex++ images are fetched from the desktop's authenticated thread-image route
+                // and cached under the attachment's own id, like a decoded media blob.
+                return try {
+                    val data = CodexPlusAdapter.loadThreadImage(server, threadID, path)
+                    CachedImage.thumbnail(attachment.id, data)?.let { MediaImageResult.Success(it) }
+                        ?: MediaImageResult.Failure(MediaAttachmentFailure.Unavailable)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: OpenCodeClientError) {
+                    MediaImageResult.Failure(
+                        if (error.statusCode == 404 || error.statusCode == 400) MediaAttachmentFailure.Unavailable
+                        else MediaAttachmentFailure.Failed,
+                    )
+                }
+            }
+        }
         val hash = attachment.mediaHash
         if (server == null || hash == null) return MediaImageResult.Failure(MediaAttachmentFailure.Unavailable)
         return when (val result = dependency(MediaReferenceClient).load(server, hash)) {

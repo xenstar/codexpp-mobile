@@ -528,7 +528,7 @@ class CodexPlusAdapterTests {
             assertEquals("Bearer device-token", sent.header("Authorization"))
             assertEquals("Hello", sent.json().getValue("text").toString().trim('"'))
             assertEquals(
-                listOf("GET /api/threads/t1", "POST /api/threads/t1/messages", "GET /api/threads/t1"),
+                listOf("GET /api/threads/t1", "POST /api/threads/t1/messages"),
                 fixture.httpRequests.map { it.route },
             )
 
@@ -714,13 +714,20 @@ class CodexPlusAdapterTests {
             }
         }
         try {
-            val id = OpenCodeClient.liveValue.sendDeliveredPrompt(
-                codex(fixture), "t1", "Hello", OpenCodeDelivery.Steer,
-            )
-            assertEquals("u-new", id)
+            val server = codex(fixture)
+            val id = OpenCodeClient.liveValue.sendDeliveredPrompt(server, "t1", "Hello", OpenCodeDelivery.Steer)
+            // HTTP 200 is delivery: the desktop's own item id is not known yet, so the send reports
+            // a local id and does not poll for the echo.
+            assertTrue("expected a generated local id, got $id", id.startsWith("codexpp-"))
             assertEquals(
-                listOf("GET /api/threads/t1", "POST /api/threads/t1/messages", "GET /api/threads/t1"),
+                listOf("GET /api/threads/t1", "POST /api/threads/t1/messages"),
                 fixture.httpRequests.map { it.route },
+            )
+            // When the echo does appear, it is renamed to the id the send reported.
+            val items = OpenCodeClient.liveValue.transcript(server, "t1", 50)
+            assertEquals(
+                listOf("u-old", id, "u-other"),
+                items.filterIsInstance<OpenCodeTranscriptItem.UserText>().map { it.id },
             )
         } finally {
             fixture.close()
@@ -1269,7 +1276,10 @@ class CodexPlusAdapterTests {
 
     @Test
     fun stockOnlyStockReadsStayInertAndUploadsFailWithoutNetwork() = runTest {
-        val fixture = WireFixture { Reply.status(500) }
+        val fixture = WireFixture { request ->
+            if (request.route == "GET /api/threads/t1/queue") Reply.Json(200, """{"ok":true,"data":{"items":[]}}""")
+            else Reply.status(500)
+        }
         try {
             val server = codex(fixture)
             val client = OpenCodeClient.liveValue
@@ -1279,17 +1289,17 @@ class CodexPlusAdapterTests {
             assertTrue(client.findMentionPaths(server, "/work/app", "Main", 10).isEmpty())
             assertTrue(client.findFiles(server, "/work/app", "Main", 10).isEmpty())
             assertTrue(client.mentionSessions(server, "First", 10).isEmpty())
+            // Codex++ pending inputs read the desktop queue route, never the stock inbox route.
             assertTrue(client.pendingInputs(server, "t1").isEmpty())
-            val pendingMove = runCatching {
-                client.setPendingInputDelivery(server, "t1", "m1", OpenCodeDelivery.Queue)
-            }.exceptionOrNull()
-            assertTrue((pendingMove as? OpenCodeClientError)?.isUnsupported == true)
+            // Leaving a row queued is already its state, so no mutation request is made.
+            client.setPendingInputDelivery(server, "t1", "m1", OpenCodeDelivery.Queue)
+            assertEquals(listOf("GET /api/threads/t1/queue"), fixture.httpRequests.map { it.route })
             val upload = runCatching {
                 client.uploadFile(server, "/work/app", File("missing.bin"), "missing.bin").toList()
             }.exceptionOrNull()
             assertTrue(upload is OpenCodeClientError)
             assertTrue((upload as OpenCodeClientError).isUnsupported)
-            assertTrue(fixture.httpRequests.isEmpty())
+            assertEquals(listOf("GET /api/threads/t1/queue"), fixture.httpRequests.map { it.route })
         } finally {
             fixture.close()
         }
