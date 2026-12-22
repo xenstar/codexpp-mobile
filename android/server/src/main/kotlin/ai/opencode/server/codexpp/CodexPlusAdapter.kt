@@ -88,7 +88,12 @@ import kotlin.time.Duration.Companion.minutes
 object CodexPlusAdapter {
     private data class ThreadRow(val raw: JsonObject, val session: OpenCodeSession, val active: Boolean)
     private data class ThreadPage(val rows: List<ThreadRow>, val nextCursor: String?)
-    private data class CodexTurn(val id: String, val items: List<JsonObject>, val error: String?)
+    private data class CodexTurn(
+        val id: String,
+        val items: List<JsonObject>,
+        val error: String?,
+        val status: String? = null,
+    )
     private data class ThreadView(
         val threadId: String,
         val title: String?,
@@ -1140,6 +1145,11 @@ object CodexPlusAdapter {
         if (sessionID.isBlank() || path.isBlank()) {
             throw OpenCodeClientError("This Codex++ image reference is incomplete.", statusCode = 404)
         }
+        if (!looksLikeImagePath(path) || path.contains("://")) {
+            // The desktop route only serves the bitmap extensions it registered; never ask it
+            // for anything else (or an external URL that is not a local thread image at all).
+            throw OpenCodeClientError("This Codex++ image type is not available on the phone.", statusCode = 400)
+        }
         return codexPlusBytes(
             server = server,
             path = "/api/threads/$sessionID/image",
@@ -1537,6 +1547,7 @@ object CodexPlusAdapter {
             id = id,
             items = raw.arrayField("items").mapNotNull { it as? JsonObject },
             error = turnErrorMessage(raw["error"]),
+            status = raw.fieldString("status"),
         )
     }
 
@@ -1620,11 +1631,19 @@ object CodexPlusAdapter {
                 else -> Unit
             }
         }
-        if (only == null) turn.error?.takeIf { it.isNotBlank() }?.let { message ->
-            items += OpenCodeTranscriptItem.RunError(
-                id = "${turn.id}:error",
-                error = OpenCodeRunError(type = "codexplus", message = message),
-            )
+        if (only == null) {
+            // The desktop normalizes turn failures to `{ message, details, kind }`; older or
+            // minimal records only carry `status`. An explicit error always wins over the status.
+            val failure = turn.error?.takeIf { it.isNotBlank() }?.let { message ->
+                OpenCodeRunError(type = "codexplus", message = message)
+            } ?: when (turn.status) {
+                "interrupted" -> OpenCodeRunError(type = "aborted", message = "Interrupted")
+                "failed" -> OpenCodeRunError(type = "codexplus", message = "The turn failed.")
+                else -> null
+            }
+            failure?.let { error ->
+                items += OpenCodeTranscriptItem.RunError(id = "${turn.id}:error", error = error)
+            }
         }
         return items
     }
@@ -1700,7 +1719,8 @@ object CodexPlusAdapter {
                     listOfNotNull(card.fieldString("path"), card.fieldString("fsPath"))
                         .any { normalizeAttachmentPath(it) == wanted }
                 } else {
-                    partUrl != null && (card.fieldString("url") ?: card.fieldString("imageUrl")) == partUrl
+                    val wantedUrl = partUrl?.trim()
+                    wantedUrl != null && (card.fieldString("url") ?: card.fieldString("imageUrl"))?.trim() == wantedUrl
                 }
             }
             if (existing >= 0) {
@@ -1732,10 +1752,13 @@ object CodexPlusAdapter {
             ?: attachment.fieldString("fsPath")?.takeIf { it.isNotBlank() }
         val url = attachment.fieldString("url") ?: attachment.fieldString("imageUrl") ?: attachment.fieldString("imageURL")
         val name = attachment.fieldString("name") ?: attachment.fieldString("label") ?: path?.let(::fileName)
+            ?: url?.takeIf { !it.startsWith("data:", ignoreCase = true) }?.let(::fileNameFromUrl)
         val mime = attachment.fieldString("mime")
         val inline = url?.let(::decodeDataUrlImage)
         return when {
-            path != null && threadID != null -> OpenCodeImageAttachment(
+            // Only the bitmap extensions the desktop registers are served by the image route;
+            // anything else (svg, documents, arbitrary files) degrades to unavailable instead.
+            path != null && threadID != null && looksLikeImagePath(path) -> OpenCodeImageAttachment(
                 id = "$id:image:$imageIndex",
                 name = name,
                 mime = mime ?: mimeFromName(name ?: path),
@@ -1777,6 +1800,12 @@ object CodexPlusAdapter {
 
     private fun fileName(path: String): String =
         path.substringAfterLast('/').substringAfterLast('\\').ifEmpty { path }
+
+    /** The last path segment of an http(s) URL, without query or fragment; null when it has none. */
+    private fun fileNameFromUrl(url: String): String? {
+        val path = url.substringBefore('?').substringBefore('#').trimEnd('/')
+        return fileName(path).takeIf { it.isNotBlank() && it != path }
+    }
 
     private fun mimeFromName(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
         "png" -> "image/png"
@@ -1869,6 +1898,7 @@ object CodexPlusAdapter {
             ?: obj.fieldString("reason")
             ?: obj.fieldString("details")
             ?: obj.fieldString("additionalDetails")
+            ?: obj.fieldString("kind")
     }
 
     private fun parseModelRef(raw: String?): OpenCodeModelRef? {

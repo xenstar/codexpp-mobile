@@ -223,14 +223,15 @@ private fun logCodexPlusFailure(method: String, path: String, elapsedMs: Long, s
 /**
  * An authenticated raw-bytes GET against the Codex++ desktop, used for thread images served by
  * `GET /api/threads/{id}/image?path=...`. Bearer auth comes from [ServerLinkClient.route] and the
- * response is capped so one attachment cannot exhaust phone memory.
+ * response is capped at the desktop route's own 20 MiB `MAX_IMAGE_BYTES` limit
+ * (`uploads.rs`) so one attachment cannot exhaust phone memory.
  */
 internal suspend fun codexPlusBytes(
     server: OpenCodeServer,
     path: String,
     query: List<Pair<String, String>> = emptyList(),
     timeout: Duration = 60.seconds,
-    maxBytes: Long = 25L * 1024 * 1024,
+    maxBytes: Long = MAX_CODEX_PLUS_IMAGE_BYTES,
 ): ByteArray {
     val startedAt = System.nanoTime()
     val link = dependency(ServerLinkClient)
@@ -272,6 +273,9 @@ internal suspend fun codexPlusBytes(
     link.noteAnswer(target.persistenceID)
     return bytes
 }
+
+/** Mirrors `MAX_IMAGE_BYTES` in the desktop's `uploads.rs` for `/api/threads/{id}/image`. */
+internal const val MAX_CODEX_PLUS_IMAGE_BYTES = 20L * 1024 * 1024
 
 /**
  * Installs a leaf-certificate pin from the pairing link without touching the process-wide TLS
