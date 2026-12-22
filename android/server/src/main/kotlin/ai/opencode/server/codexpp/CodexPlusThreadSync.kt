@@ -16,7 +16,14 @@ import kotlinx.serialization.json.JsonPrimitive
  * the baseline after every accepted frame.
  */
 internal object CodexPlusThreadSync {
-    data class Baseline(val prefix: String, val turns: List<JsonObject>)
+    data class Baseline(
+        val prefix: String,
+        val turns: List<JsonObject>,
+        /** Last acknowledged stream sequence; 0 when seeded by a plain GET. */
+        val seq: Int = 0,
+        /** Opaque resume cursor issued with [seq]; null when the server did not issue one. */
+        val cursor: String? = null,
+    )
 
     data class Accepted(val seq: Int, val data: JsonObject, val baseline: Baseline)
 
@@ -27,13 +34,14 @@ internal object CodexPlusThreadSync {
             val seq: Int,
             val base: Int,
             val prefix: String,
+            val cursor: String?,
             val keep: Int,
             val meta: JsonObject,
             val turns: List<JsonObject>,
             val append: Append?,
         ) : Frame
 
-        data class View(val seq: Int, val prefix: String, val view: JsonObject) : Frame
+        data class View(val seq: Int, val prefix: String, val cursor: String?, val view: JsonObject) : Frame
     }
 
     /**
@@ -52,30 +60,36 @@ internal object CodexPlusThreadSync {
     fun isRevoked(frame: JsonObject): Boolean = frame.strictString("type") == "revoked"
 
     /**
-     * Accepts only a first-frame `delta` (seq 1, base 0) that validates against [baseline] and
-     * [threadID], merging it into a full thread view body. `view`, `error`, `closed`, `revoked`,
-     * malformed frames, or any mismatch return null: the caller must read a full thread GET.
+     * Accepts a `delta` that validates against [baseline] and [threadID], merging it into a full
+     * thread view body. A continuing delta must carry `base == baseline.seq` and
+     * `seq == baseline.seq + 1`; a sequence reset (`base == 0, seq == 1`) is accepted only when
+     * the frame prefix still matches the held nonempty prefix. `view`, `error`, `closed`,
+     * `revoked`, malformed frames, or any mismatch return null: the caller must discard the
+     * baseline and read a fresh full view.
      */
     fun accept(baseline: Baseline, frame: JsonObject, threadID: String): Accepted? {
         val delta = parseFrame(frame) as? Frame.Delta ?: return null
         if (baseline.prefix.isEmpty()) return null
-        if (delta.seq != 1 || delta.base != 0) return null
         if (delta.prefix.isEmpty()) return null
         if (delta.meta.strictString("threadId") != threadID) return null
+        if (delta.cursor != null && !validCursor(delta.cursor)) return null
+        val sequenceValid = when {
+            delta.base == 0 -> delta.seq == 1 && baseline.prefix == delta.prefix
+            baseline.seq > 0 -> delta.base == baseline.seq && delta.seq == baseline.seq + 1
+            else -> false
+        }
+        if (!sequenceValid) return null
 
         val previous = baseline.turns
         val merged = ArrayList<JsonObject>(previous.size + delta.turns.size + 1)
         val append = delta.append
-        if (append == null) {
-            if (delta.keep !in 0..previous.size) return null
-            merged += previous.subList(0, delta.keep)
-        } else {
-            // The desktop counts the appended turn inside `keep` (sync.rs: `keep += 1` right
-            // after append_patch), so `keep` is 1..previous.size and the append targets the turn
-            // at keep - 1. `turns` then carries the turns after it.
-            if (delta.keep !in 1..previous.size) return null
-            merged += previous.subList(0, delta.keep - 1)
-            val patched = appendText(previous[delta.keep - 1], append) ?: return null
+        if (delta.keep !in 0..previous.size) return null
+        merged += previous.subList(0, delta.keep)
+        if (append != null) {
+            // `keep` excludes the appended turn: the append patches `previous.turns[keep]` and
+            // that patched turn is pushed before the frame's trailing turns.
+            if (delta.keep >= previous.size) return null
+            val patched = appendText(previous[delta.keep], append) ?: return null
             merged += patched
         }
         merged += delta.turns
@@ -85,10 +99,11 @@ internal object CodexPlusThreadSync {
         // The merged turns replace any history block the metadata may carry.
         data.remove("turnHistory")
         data["turns"] = JsonArray(turns)
+        data["prefix"] = JsonPrimitive(delta.prefix)
         return Accepted(
             seq = delta.seq,
             data = JsonObject(data),
-            baseline = Baseline(delta.prefix, turns),
+            baseline = Baseline(delta.prefix, turns, seq = delta.seq, cursor = delta.cursor),
         )
     }
 
@@ -106,7 +121,7 @@ internal object CodexPlusThreadSync {
         return Accepted(
             seq = view.seq,
             data = view.view,
-            baseline = Baseline(view.prefix, turns),
+            baseline = Baseline(view.prefix, turns, seq = view.seq, cursor = view.cursor),
         )
     }
 
@@ -142,6 +157,9 @@ internal object CodexPlusThreadSync {
             val seq = root.strictInt("seq") ?: return null
             val base = root.strictInt("base") ?: return null
             val prefix = root.strictString("prefix") ?: return null
+            val rawCursor = root.cursorField()
+            if (rawCursor == INVALID_CURSOR) return null
+            val cursor = rawCursor.takeIf { it != ABSENT_CURSOR }
             val keep = root.strictInt("keep") ?: return null
             val meta = root["meta"] as? JsonObject ?: return null
             val rawTurns = root["turns"] as? JsonArray ?: return null
@@ -154,16 +172,43 @@ internal object CodexPlusThreadSync {
                 )
                 else -> return null
             }
-            Frame.Delta(seq, base, prefix, keep, meta, turns, append)
+            Frame.Delta(seq, base, prefix, cursor, keep, meta, turns, append)
         }
         "view" -> {
             val seq = root.strictInt("seq") ?: return null
             val prefix = root.strictString("prefix") ?: return null
+            val rawCursor = root.cursorField()
+            if (rawCursor == INVALID_CURSOR) return null
+            val cursor = rawCursor.takeIf { it != ABSENT_CURSOR }
             val view = root["view"] as? JsonObject ?: return null
-            Frame.View(seq, prefix, view)
+            Frame.View(seq, prefix, cursor, view)
         }
         else -> null
     }
+
+    /** [ABSENT_CURSOR] when absent/null, [INVALID_CURSOR] when present but malformed. */
+    private fun JsonObject.cursorField(): String {
+        val raw = this["cursor"] ?: return ABSENT_CURSOR
+        if (raw is JsonNull) return ABSENT_CURSOR
+        val primitive = raw as? JsonPrimitive ?: return INVALID_CURSOR
+        if (!primitive.isString) return INVALID_CURSOR
+        val value = primitive.content
+        return if (validCursor(value)) value else INVALID_CURSOR
+    }
+
+    private fun validCursor(cursor: String): Boolean {
+        val dot = cursor.indexOf('.')
+        if (dot <= 0 || dot != cursor.lastIndexOf('.')) return false
+        val bytes = cursor.substring(0, dot)
+        val digest = cursor.substring(dot + 1)
+        if (bytes.any { it !in '0'..'9' }) return false
+        if (digest.length != 64 || digest.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) return false
+        return bytes.toLongOrNull()?.let { it in 0..0xFFFF_FFFFL } == true
+    }
+
+    /** Distinct from an absent cursor so parseFrame can reject malformed present values. */
+    private const val ABSENT_CURSOR = "\u0000absent"
+    private const val INVALID_CURSOR = "\u0000invalid"
 
     private fun JsonObject.strictString(name: String): String? =
         (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.content

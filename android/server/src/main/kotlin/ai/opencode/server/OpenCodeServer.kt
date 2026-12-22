@@ -56,6 +56,13 @@ data class OpenCodeServer(
     val protocol: OpenCodeProtocol = OpenCodeProtocol.OpenCode,
     /** SHA-256 of the self-signed Codex++ LAN certificate, copied from its one-time pairing link. */
     val certificateFingerprint: String? = null,
+    /**
+     * The addresses the pairing link's certificate pin applies to (its direct LAN/tailnet
+     * origins). Public OpenTunnel/Cloudflare addresses are deliberately absent and use the
+     * system CA and hostname verification. Empty on older saved entries means the legacy
+     * direct-only link, so the pin still covers its candidates.
+     */
+    val pinnedURLs: List<String> = emptyList(),
     /** Role returned when this Android device was paired (`view`, `message`, or `full`). */
     val codexPlusRole: String? = null,
 ) {
@@ -70,6 +77,7 @@ data class OpenCodeServer(
         append(", preferredURLs=").append(preferredURLs)
         append(", protocol=").append(protocol)
         append(", certificateFingerprint=").append(certificateFingerprint)
+        append(", pinnedURLs=").append(pinnedURLs)
         append(", codexPlusRole=").append(codexPlusRole)
         append(')')
     }
@@ -232,14 +240,36 @@ data class OpenCodeServer(
     }
 
     private fun codexPlusPinID(): String {
-        val normalized = certificateFingerprint?.trimmedWhitespace()?.replace(":", "")?.lowercase()
-        if (normalized == null || normalized.length != 64 || normalized.any { c -> c !in '0'..'9' && c !in 'a'..'f' }) {
-            return "unpinned"
-        }
+        val normalized = normalizedCertificateFingerprint() ?: return "unpinned"
         return MessageDigest.getInstance("SHA-256")
             .digest(normalized.toByteArray())
             .take(8)
             .joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * The server pin to apply to [address], or null when that address must use the platform's
+     * normal certificate and hostname checks. A pin never follows a redirect or failover onto a
+     * public host that the link did not scope it to.
+     */
+    fun certificatePinFor(address: String): String? {
+        val normalized = normalizedCertificateFingerprint() ?: return null
+        // Saved entries from before pinnedURLs existed could only list direct LAN/tailnet hosts.
+        if (pinnedURLs.isEmpty()) return normalized
+        val target = HttpOrigin.of(UrlParts.parse(address) ?: return null) ?: return null
+        val scoped = pinnedURLs.any { pinned ->
+            val parts = UrlParts.parse(pinned) ?: return@any false
+            HttpOrigin.of(parts) == target
+        }
+        return normalized.takeIf { scoped }
+    }
+
+    private fun normalizedCertificateFingerprint(): String? {
+        val normalized = certificateFingerprint?.trimmedWhitespace()?.replace(":", "")?.lowercase()
+        if (normalized == null || normalized.length != 64 || normalized.any { c -> c !in '0'..'9' && c !in 'a'..'f' }) {
+            return null
+        }
+        return normalized
     }
 
     val isSecure: Boolean get() = url.lowercase().startsWith("https")

@@ -137,6 +137,8 @@ class AppFeature : Reducer<AppFeature.State, AppFeature.Action> {
         val protocol: OpenCodeProtocol = OpenCodeProtocol.OpenCode,
         /** SHA-256 pin of a Codex++ LAN certificate, from its pairing link. */
         val certificateFingerprint: String? = null,
+        /** Addresses the Codex++ LAN pin applies to; public tunnel addresses are never included. */
+        val pinnedURLs: List<String> = emptyList(),
         /** The role the Codex++ desktop granted this device (`view`, `message` or `full`). */
         val codexPlusRole: String? = null,
         val isScanningPairingCode: Boolean = false,
@@ -205,6 +207,7 @@ class AppFeature : Reducer<AppFeature.State, AppFeature.Action> {
                     preferredURLs = preferredURLs,
                     protocol = protocol,
                     certificateFingerprint = certificateFingerprint,
+                    pinnedURLs = pinnedURLs,
                     codexPlusRole = codexPlusRole,
                 )
             }
@@ -282,6 +285,7 @@ class AppFeature : Reducer<AppFeature.State, AppFeature.Action> {
             headers = server.headers,
             protocol = server.protocol,
             certificateFingerprint = server.certificateFingerprint,
+            pinnedURLs = server.pinnedURLs,
             codexPlusRole = server.codexPlusRole,
         )
 

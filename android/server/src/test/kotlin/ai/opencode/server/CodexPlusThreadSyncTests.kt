@@ -15,6 +15,8 @@ import org.junit.Test
 class CodexPlusThreadSyncTests {
     private fun obj(text: String): JsonObject = Json.parseToJsonElement(text).jsonObject
 
+    private fun cursor(seq: Int): String = "${10 + seq}." + seq.toString(16).padStart(2, '0').repeat(32)
+
     private fun baseline(prefix: String = "p1", turns: String = """[
         {"turnId":"turn-1","items":[{"id":"u1","type":"userMessage","text":"Run"},{"id":"a1","type":"agentMessage","text":"Hel"}]}
     ]"""): CodexPlusThreadSync.Baseline =
@@ -45,11 +47,19 @@ class CodexPlusThreadSyncTests {
 
     @Test
     fun deltaAppliesAppendAndTrailingTurns() {
-        val previous = baseline()
+        val previous = CodexPlusThreadSync.acceptView(
+            obj(
+                """{"type":"view","seq":1,"prefix":"p1","cursor":"${cursor(1)}",
+                   "view":{"threadId":"t1","turns":[{"turnId":"turn-1","items":[
+                     {"id":"u1","type":"userMessage","text":"Run"},
+                     {"id":"a1","type":"agentMessage","text":"Hel"}]}]}}""",
+            ),
+            "t1",
+        )!!.baseline
         val accepted = CodexPlusThreadSync.accept(
             previous,
             obj(
-                """{"type":"delta","seq":1,"base":0,"prefix":"p2","keep":1,
+                """{"type":"delta","seq":2,"base":1,"prefix":"p2","cursor":"${cursor(2)}","keep":0,
                    "meta":{"threadId":"t1","title":"Work","cwd":"/work/app","runtime":"active"},
                    "turns":[{"turnId":"turn-2","items":[{"id":"a2","type":"agentMessage","text":"Done"}]}],
                    "append":{"index":1,"text":"lo"}}""",
@@ -58,8 +68,10 @@ class CodexPlusThreadSyncTests {
         )
         assertNotNull(accepted)
         accepted!!
-        assertEquals(1, accepted.seq)
+        assertEquals(2, accepted.seq)
         assertEquals("p2", accepted.baseline.prefix)
+        assertEquals(2, accepted.baseline.seq)
+        assertEquals(cursor(2), accepted.baseline.cursor)
         assertEquals(2, accepted.baseline.turns.size)
         val firstItems = accepted.baseline.turns[0]["items"]!!
         assertTrue(firstItems.toString().contains(""""text":"Hello""""))
@@ -76,6 +88,30 @@ class CodexPlusThreadSyncTests {
     }
 
     @Test
+    fun appendOnASecondTurnUsesKeepAsItsIndex() {
+        val previous = CodexPlusThreadSync.acceptView(
+            obj(
+                """{"type":"view","seq":1,"prefix":"p1","cursor":"${cursor(1)}","view":{"threadId":"t1","turns":[
+                   {"turnId":"turn-1","items":[{"id":"a1","type":"agentMessage","text":"one"}]},
+                   {"turnId":"turn-2","items":[{"id":"a2","type":"agentMessage","text":"two"}]}]}}""",
+            ),
+            "t1",
+        )!!.baseline
+        val accepted = CodexPlusThreadSync.accept(
+            previous,
+            obj(
+                """{"type":"delta","seq":2,"base":1,"prefix":"p2","keep":1,
+                   "meta":{"threadId":"t1"},"turns":[{"turnId":"turn-3","items":[]}],
+                   "append":{"index":0,"text":"!"}}""",
+            ),
+            "t1",
+        )!!
+        assertEquals(listOf("turn-1", "turn-2", "turn-3"), accepted.baseline.turns.map { it["turnId"].toString().trim('"') })
+        assertTrue(accepted.baseline.turns[1]["items"].toString().contains(""""text":"two!""""))
+        assertTrue(accepted.baseline.turns[0]["items"].toString().contains(""""text":"one""""))
+    }
+
+    @Test
     fun deltaWithoutAppendTruncatesAtKeep() {
         val previous = baseline(
             turns = """[
@@ -87,7 +123,7 @@ class CodexPlusThreadSyncTests {
         val accepted = CodexPlusThreadSync.accept(
             previous,
             obj(
-                """{"type":"delta","seq":1,"base":0,"prefix":"p2","keep":1,
+                """{"type":"delta","seq":1,"base":0,"prefix":"p1","keep":1,
                    "meta":{"threadId":"t1","cwd":"/work/app"},"turns":[{"turnId":"turn-new","items":[]}]}""",
             ),
             "t1",
@@ -98,7 +134,7 @@ class CodexPlusThreadSyncTests {
         val appended = CodexPlusThreadSync.accept(
             previous,
             obj(
-                """{"type":"delta","seq":1,"base":0,"prefix":"p3","keep":3,
+                """{"type":"delta","seq":1,"base":0,"prefix":"p1","keep":3,
                    "meta":{"threadId":"t1","cwd":"/work/app"},"turns":[{"turnId":"turn-new","items":[]}]}""",
             ),
             "t1",
@@ -109,29 +145,32 @@ class CodexPlusThreadSyncTests {
     @Test
     fun malformedOrMismatchedDeltasAreRejected() {
         val previous = baseline()
-        // The desktop counts the appended turn inside `keep` (sync.rs `keep += 1`), so a frame
-        // with `append` and `keep` 0 matches no desktop build.
-        val good = """{"type":"delta","seq":1,"base":0,"prefix":"p2","keep":1,
+        // `keep` excludes the appended turn: on a one-turn baseline only keep=0 can append.
+        val good = """{"type":"delta","seq":1,"base":0,"prefix":"p1","cursor":"${cursor(1)}","keep":0,
             "meta":{"threadId":"t1","cwd":"/work/app"},"turns":[],
-            "append":{"index":0,"text":"lo"}}"""
+            "append":{"index":1,"text":"lo"}}"""
         assertNotNull(CodexPlusThreadSync.accept(previous, obj(good), "t1"))
 
         val rejected = listOf(
             good.replace("\"seq\":1", "\"seq\":2"),
             good.replace("\"base\":0", "\"base\":1"),
-            good.replace("\"prefix\":\"p2\"", "\"prefix\":\"\""),
-            good.replace("\"prefix\":\"p2\"", "\"prefix\":null"),
+            good.replace("\"prefix\":\"p1\"", "\"prefix\":\"\""),
+            good.replace("\"prefix\":\"p1\"", "\"prefix\":null"),
+            good.replace("\"prefix\":\"p1\"", "\"prefix\":\"p2\""),
             good.replace("\"threadId\":\"t1\"", "\"threadId\":\"t2\""),
             good.replace("\"threadId\":\"t1\",", ""),
-            good.replace("\"keep\":1", "\"keep\":-1"),
-            good.replace("\"keep\":1", "\"keep\":5"),
-            good.replace("\"keep\":1", "\"keep\":0"),
-            good.replace("\"index\":0", "\"index\":2"),
-            good.replace("\"index\":0", "\"index\":-1"),
+            good.replace("\"keep\":0", "\"keep\":-1"),
+            good.replace("\"keep\":0", "\"keep\":5"),
+            good.replace("\"keep\":0", "\"keep\":1"),
+            good.replace("\"index\":1", "\"index\":2"),
+            good.replace("\"index\":1", "\"index\":-1"),
             good.replace("\"text\":\"lo\"", "\"text\":5"),
             good.replace("\"turns\":[]", "\"turns\":[\"not-a-turn\"]"),
             good.replace("\"turns\":[]", "\"turns\":null"),
             good.replace("\"meta\":{\"threadId\":\"t1\",\"cwd\":\"/work/app\"},", ""),
+            good.replace("\"cursor\":\"${cursor(1)}\"", "\"cursor\":\"bad\""),
+            good.replace("\"cursor\":\"${cursor(1)}\"", "\"cursor\":5"),
+            good.replace("\"cursor\":\"${cursor(1)}\"", "\"cursor\":\"${cursor(1)}0\""),
             """{"type":"view","seq":1,"prefix":"p2","view":{"threadId":"t1","turns":[]}}""",
             """{"type":"error","message":"busy"}""",
             """{"type":"closed","reconnect":true}""",
@@ -144,13 +183,43 @@ class CodexPlusThreadSyncTests {
     }
 
     @Test
+    fun continuingDeltaRequiresPreviousSequenceBaseAndMatchingResetPrefix() {
+        val previous = CodexPlusThreadSync.Baseline(
+            prefix = "p1",
+            turns = listOf(obj("""{"turnId":"turn-1","items":[]}""")),
+            seq = 4,
+            cursor = cursor(4),
+        )
+        val good = """{"type":"delta","seq":5,"base":4,"prefix":"p5","cursor":"${cursor(5)}","keep":0,
+            "meta":{"threadId":"t1"},"turns":[]}"""
+        assertEquals(5, CodexPlusThreadSync.accept(previous, obj(good), "t1")!!.seq)
+
+        val rejected = listOf(
+            good.replace("\"seq\":5", "\"seq\":6"),
+            good.replace("\"base\":4", "\"base\":3"),
+            good.replace("\"seq\":5", "\"seq\":4"),
+            // A reset (base 0, seq 1) with the wrong prefix is rejected, not merged.
+            """{"type":"delta","seq":1,"base":0,"prefix":"p2","keep":0,"meta":{"threadId":"t1"},"turns":[]}""",
+        )
+        for (frame in rejected) {
+            assertNull(frame, CodexPlusThreadSync.accept(previous, obj(frame), "t1"))
+        }
+        val reset = CodexPlusThreadSync.accept(
+            previous,
+            obj("""{"type":"delta","seq":1,"base":0,"prefix":"p1","cursor":"${cursor(1)}","keep":0,"meta":{"threadId":"t1"},"turns":[]}"""),
+            "t1",
+        )!!
+        assertEquals(1, reset.baseline.seq)
+    }
+
+    @Test
     fun appendToATurnWithoutTextIsRejected() {
         val previous = baseline(turns = """[{"turnId":"turn-1","items":[{"id":"a1","type":"agentMessage"}]}]""")
         assertNull(
             CodexPlusThreadSync.accept(
                 previous,
                 obj(
-                    """{"type":"delta","seq":1,"base":0,"prefix":"p2","keep":1,
+                    """{"type":"delta","seq":1,"base":0,"prefix":"p1","keep":0,
                        "meta":{"threadId":"t1"},"turns":[],"append":{"index":0,"text":"lo"}}""",
                 ),
                 "t1",
@@ -169,19 +238,21 @@ class CodexPlusThreadSyncTests {
     @Test
     fun aFirstFrameViewSeedsTheBaselineFromItsPrefix() {
         val frame = obj(
-            """{"type":"view","seq":1,"prefix":"p1","view":{"threadId":"t1","title":"Work","cwd":"/work/app",
+            """{"type":"view","seq":1,"prefix":"p1","cursor":"${cursor(1)}","view":{"threadId":"t1","title":"Work","cwd":"/work/app",
                "turnHistory":{"history":[{"turnId":"live","items":[{"id":"a1","type":"agentMessage","text":"Hi"}]}]},"turns":[]}}""",
         )
         val accepted = CodexPlusThreadSync.acceptView(frame, "t1")!!
         assertEquals(1, accepted.seq)
         assertEquals("p1", accepted.baseline.prefix)
+        assertEquals(1, accepted.baseline.seq)
+        assertEquals(cursor(1), accepted.baseline.cursor)
         assertEquals(listOf("live"), accepted.baseline.turns.map { it["turnId"].toString().trim('"') })
         assertEquals("t1", (accepted.data["threadId"] as kotlinx.serialization.json.JsonPrimitive).content)
     }
 
     @Test
     fun aViewFrameWithoutAUsablePrefixThreadOrTurnsIsRejected() {
-        val good = """{"type":"view","seq":1,"prefix":"p1","view":{"threadId":"t1","turns":[{"turnId":"turn-1","items":[]}]}}"""
+        val good = """{"type":"view","seq":1,"prefix":"p1","cursor":"${cursor(1)}","view":{"threadId":"t1","turns":[{"turnId":"turn-1","items":[]}]}}"""
         assertNotNull(CodexPlusThreadSync.acceptView(obj(good), "t1"))
         val rejected = listOf(
             good.replace("\"seq\":1", "\"seq\":2"),
@@ -189,6 +260,7 @@ class CodexPlusThreadSyncTests {
             good.replace("\"prefix\":\"p1\"", "\"prefix\":null"),
             good.replace("\"threadId\":\"t1\"", "\"threadId\":\"t2\""),
             good.replace("\"threadId\":\"t1\",", ""),
+            good.replace("\"cursor\":\"${cursor(1)}\"", "\"cursor\":\"bad\""),
             good.replace("\"turns\":[{\"turnId\":\"turn-1\",\"items\":[]}]", "\"turns\":[\"x\"]"),
             good.replace("\"turns\":[{\"turnId\":\"turn-1\",\"items\":[]}]", "\"turns\":null"),
             """{"type":"delta","seq":1,"base":0,"prefix":"p2","keep":0,"meta":{"threadId":"t1"},"turns":[]}""",

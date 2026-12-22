@@ -176,7 +176,9 @@ private fun codexPlusStatusError(status: Int, retryAfter: String?, envelopeError
  * verifier. The verifier accepts a session only when that same pinned leaf is present.
  */
 private fun OkHttpClient.withCodexPlusPin(server: OpenCodeServer): OkHttpClient {
-    val pin = server.certificateFingerprint?.let(::normalizeCodexPlusFingerprint) ?: return this
+    // Only the address the link scoped the pin to may use it; public tunnel hosts keep the
+    // system trust store and standard hostname verification.
+    val pin = server.certificatePinFor(server.url)?.let(::normalizeCodexPlusFingerprint) ?: return this
     // OkHttp compares the socket factory and hostname verifier by identity when deciding whether
     // a pooled connection may be reused. Minting them per request silently disabled keep-alive
     // (one TLS handshake per call); share one instance per pin instead.
@@ -267,6 +269,16 @@ internal suspend fun readCodexPlusThreadFrame(
         buildList {
             add("sync" to "1")
             baseline?.prefix?.takeIf { it.isNotEmpty() }?.let { add("have" to it) }
+            val held = baseline
+            val resumeCursor = held?.cursor
+            if (held != null && held.seq > 0 && resumeCursor != null) {
+                // Reconnect: the last acknowledged frame's opaque cursor and sequence.
+                add("resume" to resumeCursor)
+                add("lastSeq" to held.seq.toString())
+            } else {
+                // First subscribe (or no cursor yet): ask the server to attach cursors to frames.
+                add("resume" to "1")
+            }
         },
     ) ?: throw OpenCodeClientError(localized(R.string.server_error_invalid_url))
     val builder = Request.Builder().url(url).get()

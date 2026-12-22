@@ -62,8 +62,8 @@ This summary is based on existing unit tests, mock servers, emulator checks, and
 | --- | --- |
 | Pairing, manual server entry, connection | Implemented and exercised in mock/emulator paths; full real-device matrix is incomplete |
 | Thread list and opening a thread | Implemented and covered by mock/emulator tests |
-| History, restart, reconnect recovery | Tests exist; real long threads can still lose messages |
-| Sending, streaming, stop | Paths exist; real Codex++ desktop setups still report send or echo failures |
+| History, restart, reconnect recovery | Multi-batch cursor paging and resumable thread-view frames are mock-tested against the v2.9.16 protocol; real long-thread validation is still pending |
+| Sending, streaming, stop | Delayed read-back with trimmed comparison and no automatic replay are mock-tested; real desktop send/echo validation is still pending |
 | Command and file-change approvals | Limited approval types only; live desktop round-trip still needs verification |
 | Running task state sync | Known unreliable; phone and desktop can disagree |
 | Agent / model selection | Display and empty-state handling are tested; changing the desktop's next request is still unfinished |
@@ -71,7 +71,7 @@ This summary is based on existing unit tests, mock servers, emulator checks, and
 | Sleep, network change, process restart | Covered in mock/emulator tests; testing on real phones is incomplete |
 | Permissions, revocation, expiry, replay protection | Not fully verified |
 | Attachments, uploads, rich approvals, notifications | Not part of the first beta or still incomplete |
-| OpenTunnel, Cloudflare remote access | Not implemented; lower priority than core stability |
+| OpenTunnel, Cloudflare remote access | Pairing `cf` parsing and per-address TLS policy (system CA for public hosts, `fp` only for LAN/tailnet) are implemented and mock-tested; real-device validation is pending |
 | UI smoothness | Still slower than the official OpenCode app; no matching on-device benchmark yet |
 
 The immediate priorities are: **real desktop message sending, running-state sync, complete long-thread history, working agent/model selection, real-device acceptance, and UI smoothness.**
@@ -150,7 +150,7 @@ Before opening a PR:
 4. Fix agent/model selection and verify what the desktop actually uses.
 5. Measure and improve scrolling, streaming, and navigation performance.
 6. Complete permission, revocation, reconnect, and real-device compatibility testing.
-7. Revisit iOS, remote connectivity, notifications, and secondary features later.
+7. Validate the existing OpenTunnel/Cloudflare public entry on real devices, then revisit iOS, notifications, and secondary features.
 
 ## Credits and license
 

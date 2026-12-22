@@ -74,11 +74,23 @@ class CodexPlusAdapterTests {
         assertEquals("AB12CD34", link.code)
         assertEquals("https://box.example:7443", link.origin)
         assertEquals(fingerprint, link.fingerprint)
-        assertEquals(listOf("https://lan.example:7443", "https://10.0.0.2:7443"), link.alternateOrigins)
-        // Redemption tries every listed address; the saved server stores no stock alternate URLs.
+        assertEquals(
+            listOf("https://lan.example:7443", "https://10.0.0.2:7443", "https://relay.example"),
+            link.alternateOrigins,
+        )
+        assertEquals(listOf("https://relay.example"), link.publicOrigins)
+        // Redemption tries every listed address, including the public entry.
         assertEquals(listOf(link.origin) + link.alternateOrigins, link.redeemOrigins)
-        assertEquals(emptyList<String>(), link.server.alternateURLs)
+        assertEquals(link.alternateOrigins, link.server.alternateURLs)
         assertEquals(OpenCodeProtocol.CodexPlus, link.server.protocol)
+        // The link's pin covers only its direct LAN/tailnet origins, never the cf public host.
+        val pinned = listOf("https://box.example:7443", "https://lan.example:7443", "https://10.0.0.2:7443")
+        assertEquals(pinned, link.pinnedOrigins)
+        assertEquals(pinned, link.server.pinnedURLs)
+        assertEquals(fingerprint, link.server.certificatePinFor("https://box.example:7443"))
+        assertEquals(fingerprint, link.server.certificatePinFor("https://10.0.0.2:7443"))
+        assertNull(link.server.certificatePinFor("https://relay.example"))
+        assertNull(link.server.certificatePinFor("https://other.example"))
         // Sharing the link keeps the protocol and pin.
         assertEquals(link, OpenCodePairingLink.decode(link.deepLinkURL))
     }
@@ -88,7 +100,10 @@ class CodexPlusAdapterTests {
         val link = OpenCodePairingLink.decode("https://relay.example/#pair=abcd1234&net=n1&ticket=t1&cf=relay.example")!!
         assertEquals(OpenCodeProtocol.CodexPlus, link.protocol)
         assertNull(link.fingerprint)
+        assertTrue(link.pinnedOrigins.isEmpty())
         assertEquals("https://relay.example", link.origin)
+        assertNull(link.server.certificateFingerprint)
+        assertNull(link.server.certificatePinFor("https://relay.example"))
         assertTrue(OpenCodePairingLink.isPairingEndpoint("https://relay.example/#pair=abcd1234"))
     }
 
@@ -105,6 +120,10 @@ class CodexPlusAdapterTests {
             "https://box.example/#pair=abcd1234&alt=lan.example,",
             "https://box.example/#pair=abcd1234&alt=,lan.example",
             "https://box.example/#pair=abcd1234&alt=lan.example/path",
+            "https://box.example/#pair=abcd1234&cf=",
+            "https://box.example/#pair=abcd1234&cf=relay.example:443",
+            "https://box.example/#pair=abcd1234&cf=https://relay.example",
+            "https://box.example/#pair=abcd1234&cf=relay.example&cf=other.example",
             "https://box.example/#pair=abcd1234&unknown=1",
             "https://user@box.example/#pair=abcd1234",
         )) {
@@ -135,6 +154,7 @@ class CodexPlusAdapterTests {
             assertEquals("message", paired.codexPlusRole)
             assertEquals("Studio Box", paired.name)
             assertEquals(fingerprint, paired.certificateFingerprint)
+            assertEquals(listOf(fixture.url), paired.pinnedURLs)
             assertEquals(fixture.url, paired.url)
             assertTrue(paired.alternateURLs.isEmpty())
         } finally {
@@ -285,6 +305,107 @@ class CodexPlusAdapterTests {
     }
 
     @Test
+    fun historyBatchesBindEachEarlierCursorToThatBatchesFirstTurn() = runTest {
+        fun turn(n: Int) = """{"turnId":"t$n","items":[{"id":"a$n","type":"agentMessage","text":"m$n"}]}"""
+        fun page(turns: String, earlier: String? = null, truncated: Int = 0): Reply = Reply.Json(
+            200,
+            """{"ok":true,"data":{"turns":[$turns],"truncatedTurns":$truncated${earlier?.let { ""","earlierCursor":"$it"""" }.orEmpty()}}}""",
+        )
+        val earlierRequests = mutableListOf<Pair<String?, String?>>()
+        val fixture = WireFixture { request ->
+            when (request.route) {
+                "GET /api/threads/t1" -> Reply.Json(
+                    200,
+                    """{"ok":true,"data":{"threadId":"t1","truncatedTurns":5,"turns":[${turn(6)}]}}""",
+                )
+                "GET /api/threads/t1/earlier" -> {
+                    val before = request.queryValue("before")
+                    val cursor = request.queryValue("cursor")
+                    earlierRequests += before to cursor
+                    // Same guard as the desktop: a cursor is valid only with the first turn of the
+                    // batch that issued it. A mismatched pair is HTTP 400.
+                    when (before to cursor) {
+                        "t6" to null -> page("${turn(4)},${turn(5)}", earlier = "c43", truncated = 3)
+                        "t4" to "c43" -> page("${turn(2)},${turn(3)}", earlier = "c21", truncated = 1)
+                        "t2" to "c21" -> page(turn(1))
+                        else -> Reply.Json(400, """{"ok":false,"error":"历史游标与当前会话不匹配"}""")
+                    }
+                }
+                else -> Reply.status(404)
+            }
+        }
+        try {
+            val client = OpenCodeClient.liveValue
+            val s = codex(fixture)
+            val loaded = mutableListOf<String>()
+            var cursor: String? = null
+            var pages = 0
+            do {
+                val page = client.historyPage(s, "t1", cursor)
+                loaded += page.items.map(OpenCodeTranscriptItem::id)
+                cursor = page.next
+                pages++
+            } while (cursor != null && pages < 12)
+            assertNull("paging must terminate at the oldest batch", cursor)
+            assertEquals(listOf("a6", "a4", "a5", "a2", "a3", "a1"), loaded)
+            assertEquals(loaded.size, loaded.toSet().size)
+            assertEquals(listOf("t6" to null, "t4" to "c43", "t2" to "c21"), earlierRequests)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun threadRefreshWalksEveryIndexPageBeforeReportingDeletions() = runTest {
+        fun thread(id: String, updatedAt: String) =
+            """{"id":"$id","title":"Thread $id","preview":"","cwd":"/work/app","model":"openai/gpt-5","updatedAt":"$updatedAt","archived":false,"status":"idle"}"""
+        fun page(threads: String, next: String? = null): Reply =
+            Reply.Json(200, """{"ok":true,"data":{"nextCursor":${next?.let { "\"$it\"" } ?: "null"},"threads":[$threads]}}""")
+        var threadCalls = 0
+        val fixture = WireFixture { request ->
+            when (request.route) {
+                "GET /api/changes" -> when (request.queryValue("since")) {
+                    null -> Reply.Json(200, """{"ok":true,"data":{"cursor":"c1","changed":true}}""")
+                    "c1" -> Reply.Json(200, """{"ok":true,"data":{"cursor":"c2","changed":true}}""")
+                    else -> Reply.Json(200, """{"ok":true,"data":{"cursor":"c3","changed":true}}""")
+                }
+                "GET /api/threads" -> {
+                    threadCalls++
+                    when (threadCalls) {
+                        // Initial snapshot: t2 and t3 live on page 2.
+                        1 -> page("${thread("t1", "2026-12-20T10:00:00Z")},${thread("t2", "2026-12-20T10:00:00Z")}", next = "p2")
+                        2 -> page(thread("t3", "2026-12-20T10:00:00Z"))
+                        // Changed poll: page 1 now holds only t1; t2/t3 moved to page 2.
+                        3 -> page(thread("t1", "2026-12-20T10:01:00Z"), next = "p2")
+                        4 -> page("${thread("t2", "2026-12-20T10:00:00Z")},${thread("t3", "2026-12-20T10:00:00Z")}")
+                        else -> page("${thread("t1", "2026-12-20T10:01:00Z")},${thread("t2", "2026-12-20T10:00:00Z")},${thread("t3", "2026-12-20T10:00:00Z")}")
+                    }
+                }
+                else -> Reply.status(404)
+            }
+        }
+        try {
+            val events = OpenCodeClient.liveValue.events(codex(fixture)).take(4).toList()
+            assertEquals(
+                listOf(
+                    OpenCodeServerEvent.Connected,
+                    OpenCodeServerEvent.AttentionChanged(null),
+                    OpenCodeServerEvent.MessageInvalidated("t1"),
+                    OpenCodeServerEvent.AttentionChanged(null),
+                ),
+                events,
+            )
+            assertTrue("no unseen thread may be reported deleted", events.none { it is OpenCodeServerEvent.SessionDeleted })
+            assertEquals(
+                listOf(null, "p2", null, "p2"),
+                fixture.httpRequests.filter { it.route == "GET /api/threads" }.map { it.queryValue("cursor") }.take(4),
+            )
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
     fun aViewOnlyPairingCannotSendOrInterrupt() = runTest {
         val fixture = WireFixture { Reply.Json(200, """{"ok":true,"data":{}}""") }
         try {
@@ -377,12 +498,59 @@ class CodexPlusAdapterTests {
             val link = OpenCodePairingLink.decode("https://${fixture.host}/#pair=ab12cd34&fp=$fingerprint&alt=other.example")!!
             val paired = OpenCodeClient.liveValue.redeemPairing(link)
             assertEquals(listOf("https://other.example"), paired.alternateURLs)
+            assertEquals(listOf("https://${fixture.host}", "https://other.example"), paired.pinnedURLs)
             assertEquals("https://${fixture.host}", paired.url)
-            // A codexplus link's own descriptor still has no alternates; redemption discovers the winner.
-            assertTrue(link.server.alternateURLs.isEmpty())
+            // The link's own descriptor lists every address it can redeem on.
+            assertEquals(listOf("https://other.example"), link.server.alternateURLs)
         } finally {
             fixture.close()
         }
+    }
+
+    @Test
+    fun publicCloudflarePairingUsesSystemTrustAndStoresNoPin() = runTest {
+        val fixture = WireFixture { request ->
+            if (request.route == "POST /api/pair") {
+                Reply.Json(200, """{"ok":true,"data":{"token":"issued-token","device":{"role":"full"}}}""")
+            } else {
+                Reply.status(404)
+            }
+        }
+        try {
+            val link = OpenCodePairingLink.decode("https://${fixture.host}/#pair=ab12cd34&cf=${fixture.host}")!!
+            assertEquals(listOf(fixture.url), link.publicOrigins)
+            assertTrue(link.pinnedOrigins.isEmpty())
+            val paired = OpenCodeClient.liveValue.redeemPairing(link)
+            assertNull(paired.certificateFingerprint)
+            assertTrue(paired.pinnedURLs.isEmpty())
+            assertEquals(fixture.url, paired.url)
+            assertEquals("issued-token", paired.password)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun certificatePinScopeNeverExtendsToAPublicOrigin() {
+        val legacy = OpenCodeServer(
+            url = "https://192.168.1.20:7443",
+            username = "opencode",
+            password = "",
+            alternateURLs = listOf("https://box.tailnet.example:7443"),
+            protocol = OpenCodeProtocol.CodexPlus,
+            certificateFingerprint = fingerprint,
+        )
+        // Saved entries from older LAN-only links have no pinnedURLs yet; the pin still applies.
+        assertEquals(fingerprint, legacy.certificatePinFor("https://192.168.1.20:7443"))
+        assertEquals(fingerprint, legacy.certificatePinFor("https://box.tailnet.example:7443"))
+
+        val scoped = legacy.copy(
+            alternateURLs = legacy.alternateURLs + "https://relay.example",
+            pinnedURLs = listOf("https://192.168.1.20:7443", "https://box.tailnet.example:7443"),
+        )
+        assertEquals(fingerprint, scoped.certificatePinFor("https://192.168.1.20:7443"))
+        assertEquals(fingerprint, scoped.certificatePinFor("https://box.tailnet.example:7443"))
+        assertNull(scoped.certificatePinFor("https://relay.example"))
     }
 
     @Test
@@ -579,10 +747,9 @@ class CodexPlusAdapterTests {
             assertEquals(409, error.statusCode)
             assertFalse(error.mayHaveReachedServer)
             assertTrue(error.message.contains("not sent again"))
-            assertEquals(
-                listOf("GET /api/threads/t1", "POST /api/threads/t1/messages", "GET /api/threads/t1"),
-                fixture.httpRequests.map { it.route },
-            )
+            val routes = fixture.httpRequests.map { it.route }
+            assertEquals(listOf("GET /api/threads/t1", "POST /api/threads/t1/messages"), routes.take(2))
+            assertEquals(22, routes.count { it == "GET /api/threads/t1" }) // one snapshot + 21 read-back polls
         } finally {
             fixture.close()
         }

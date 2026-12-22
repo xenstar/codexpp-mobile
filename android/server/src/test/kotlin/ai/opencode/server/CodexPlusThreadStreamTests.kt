@@ -52,15 +52,31 @@ class CodexPlusThreadStreamTests {
             "turns":[{"turnId":"turn-1","items":[{"id":"$itemID","type":"agentMessage","text":"$text"}]}]}}"""
     }
 
-    private fun viewFrame(text: String, prefix: String, seq: Int = 1, threadID: String = "t1"): String =
-        """{"type":"view","seq":$seq,"prefix":"$prefix","view":{"threadId":"$threadID","title":"Work","cwd":"/work/app","runtime":"active",
+    private fun cursorFor(seq: Int): String = "${10 + seq}." + seq.toString(16).padStart(2, '0').repeat(32)
+
+    private fun viewFrame(
+        text: String,
+        prefix: String,
+        seq: Int = 1,
+        threadID: String = "t1",
+        cursor: String = cursorFor(seq),
+    ): String =
+        """{"type":"view","seq":$seq,"prefix":"$prefix","cursor":"$cursor","view":{"threadId":"$threadID","title":"Work","cwd":"/work/app","runtime":"active",
             "turns":[{"turnId":"turn-1","items":[{"id":"a1","type":"agentMessage","text":"$text"}]}]}}"""
 
-    // The desktop counts an appended turn inside `keep` (sync.rs `keep += 1`), so an append to
-    // the single turn of these fixtures is `keep: 1`.
-    private fun delta(prefix: String, keep: Int = 1, append: String? = null, threadID: String = "t1"): String {
+    // `keep` excludes the appended turn, so appending to the single turn of these fixtures is
+    // `keep: 0` and patches `turns[0]` at append index 0.
+    private fun delta(
+        prefix: String,
+        seq: Int = 2,
+        base: Int = seq - 1,
+        keep: Int = 0,
+        append: String? = null,
+        cursor: String = cursorFor(seq),
+        threadID: String = "t1",
+    ): String {
         val appendField = append?.let { ""","append":{"index":0,"text":"${it.replace("\"", "\\\"")}"}""" } ?: ""
-        return """{"type":"delta","seq":1,"base":0,"prefix":"$prefix","keep":$keep,
+        return """{"type":"delta","seq":$seq,"base":$base,"prefix":"$prefix","cursor":"$cursor","keep":$keep,
             "meta":{"threadId":"$threadID","title":"Work","cwd":"/work/app","runtime":"active"},"turns":[]$appendField}"""
     }
 
@@ -96,11 +112,18 @@ class CodexPlusThreadStreamTests {
 
     private fun RecordedRequest.query(name: String): String? = requestUrl?.queryParameter(name)
 
-    private fun assertStreamRequest(request: RecordedRequest, have: String?) {
+    private fun assertStreamRequest(
+        request: RecordedRequest,
+        have: String?,
+        resume: String = "1",
+        lastSeq: Int? = null,
+    ) {
         assertEquals("GET", request.method)
         assertEquals("/api/threads/t1/stream", request.requestUrl!!.encodedPath)
         assertEquals("1", request.query("sync"))
         assertEquals(have, request.query("have"))
+        assertEquals(resume, request.query("resume"))
+        assertEquals(lastSeq?.toString(), request.query("lastSeq"))
         assertEquals("Bearer device-token", request.getHeader("Authorization"))
     }
 
@@ -117,8 +140,8 @@ class CodexPlusThreadStreamTests {
         assertEquals("""{"ack":1}""", probe1.received.poll(5, TimeUnit.SECONDS))
 
         assertEquals("Hello", transcriptText(api))
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1")
-        assertEquals("""{"ack":1}""", probe2.received.poll(5, TimeUnit.SECONDS))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = 1)
+        assertEquals("""{"ack":2}""", probe2.received.poll(5, TimeUnit.SECONDS))
 
         // Neither read fell back to the full thread GET.
         assertNull(mock.takeRequest(200, TimeUnit.MILLISECONDS))
@@ -139,12 +162,12 @@ class CodexPlusThreadStreamTests {
 
         // The server rejected the p1 baseline with a fresh full view: use it, do not GET again.
         assertEquals("Hello!", transcriptText(api))
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1")
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = 1)
         assertEquals("""{"ack":1}""", probe2.received.poll(5, TimeUnit.SECONDS))
 
         assertEquals("Hello! again", transcriptText(api))
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p3")
-        assertEquals("""{"ack":1}""", probe3.received.poll(5, TimeUnit.SECONDS))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p3", resume = cursorFor(1), lastSeq = 1)
+        assertEquals("""{"ack":2}""", probe3.received.poll(5, TimeUnit.SECONDS))
         assertNull(mock.takeRequest(200, TimeUnit.MILLISECONDS))
     }
 
@@ -158,7 +181,7 @@ class CodexPlusThreadStreamTests {
         }
         mock.enqueue(ws2)
         mock.enqueue(json(view(text = "Fresh", prefix = "p9")))
-        val (ws3, probe3) = upgrade { socket -> socket.send(delta(prefix = "p10", append = "!")) }
+        val (ws3, probe3) = upgrade { socket -> socket.send(viewFrame("Fresh!", "p10")) }
         mock.enqueue(ws3)
 
         val api = codex()
@@ -166,7 +189,7 @@ class CodexPlusThreadStreamTests {
         assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = null)
 
         assertEquals("Fresh", transcriptText(api))
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1")
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = 1)
         assertNull("A rejected delta must not be acknowledged", probe.received.poll(300, TimeUnit.MILLISECONDS))
         val fallback = mock.takeRequest(5, TimeUnit.SECONDS)!!
         assertEquals("/api/threads/t1", fallback.requestUrl!!.encodedPath)
@@ -184,7 +207,7 @@ class CodexPlusThreadStreamTests {
         val (ws1, _) = upgrade { socket -> socket.close(1000, "bye") }
         mock.enqueue(ws1)
         mock.enqueue(json(view(text = "Hello", prefix = "p2")))
-        val (ws2, probe2) = upgrade { socket -> socket.send(delta(prefix = "p3", append = "!")) }
+        val (ws2, probe2) = upgrade { socket -> socket.send(delta(prefix = "p2", seq = 1, base = 0, append = "!")) }
         mock.enqueue(ws2)
 
         val api = codex()
@@ -291,13 +314,13 @@ class CodexPlusThreadStreamTests {
             fail("Expected the interrupted read to surface")
         } catch (_: OpenCodeClientError) {
         }
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1")
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = 1)
         assertEquals("/api/threads/t1", mock.takeRequest(5, TimeUnit.SECONDS)!!.requestUrl!!.encodedPath)
 
         // Back on Wi-Fi: the retained baseline still matches, so only a delta is needed.
         assertEquals("Hello", transcriptText(api))
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1")
-        assertEquals("""{"ack":1}""", probe3.received.poll(5, TimeUnit.SECONDS))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = 1)
+        assertEquals("""{"ack":2}""", probe3.received.poll(5, TimeUnit.SECONDS))
     }
 
     @Test
@@ -309,7 +332,7 @@ class CodexPlusThreadStreamTests {
         mock.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
         // Back online, the response has advanced and completed history changed, so the server
         // answers the retained have=p1 with a fresh full view instead of a delta.
-        val (ws2, probe2) = upgrade { socket -> socket.send(viewFrame("Hello world", "p3")) }
+        val (ws2, probe2) = upgrade { socket -> socket.send(viewFrame("Hello world", "p3", cursor = cursorFor(9))) }
         mock.enqueue(ws2)
         val (ws3, probe3) = upgrade { socket -> socket.send(delta(prefix = "p4", append = "!")) }
         mock.enqueue(ws3)
@@ -322,16 +345,16 @@ class CodexPlusThreadStreamTests {
             fail("Expected the interrupted read to surface")
         } catch (_: OpenCodeClientError) {
         }
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1")
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = 1)
         assertEquals("/api/threads/t1", mock.takeRequest(5, TimeUnit.SECONDS)!!.requestUrl!!.encodedPath)
 
         assertEquals("Hello world", transcriptText(api))
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1")
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = 1)
         assertEquals("""{"ack":1}""", probe2.received.poll(5, TimeUnit.SECONDS))
 
         assertEquals("Hello world!", transcriptText(api))
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p3")
-        assertEquals("""{"ack":1}""", probe3.received.poll(5, TimeUnit.SECONDS))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p3", resume = cursorFor(9), lastSeq = 1)
+        assertEquals("""{"ack":2}""", probe3.received.poll(5, TimeUnit.SECONDS))
         assertNull(mock.takeRequest(200, TimeUnit.MILLISECONDS))
     }
 
@@ -341,18 +364,18 @@ class CodexPlusThreadStreamTests {
         mock.enqueue(ws1)
         val (ws2, probe2) = upgrade { socket -> socket.send(delta(prefix = "p2", append = "lo")) }
         mock.enqueue(ws2)
-        val (ws3, probe3) = upgrade { socket -> socket.send(delta(prefix = "p3", append = " world")) }
+        val (ws3, probe3) = upgrade { socket -> socket.send(delta(prefix = "p3", seq = 3, base = 2, append = " world")) }
         mock.enqueue(ws3)
 
         val api = codex()
         assertEquals("Hel", transcriptText(api))
         assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = null)
         assertEquals("Hello", transcriptText(api))
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1")
-        assertEquals("""{"ack":1}""", probe2.received.poll(5, TimeUnit.SECONDS))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = 1)
+        assertEquals("""{"ack":2}""", probe2.received.poll(5, TimeUnit.SECONDS))
         assertEquals("Hello world", transcriptText(api))
-        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p2")
-        assertEquals("""{"ack":1}""", probe3.received.poll(5, TimeUnit.SECONDS))
+        assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p2", resume = cursorFor(2), lastSeq = 2)
+        assertEquals("""{"ack":3}""", probe3.received.poll(5, TimeUnit.SECONDS))
         assertNull(mock.takeRequest(200, TimeUnit.MILLISECONDS))
     }
 }

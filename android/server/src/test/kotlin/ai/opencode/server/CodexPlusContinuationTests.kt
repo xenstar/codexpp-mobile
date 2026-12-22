@@ -119,7 +119,7 @@ class CodexPlusContinuationTests {
     }
 
     @Test
-    fun ambiguousPostCanMistakeAnIdenticalDesktopSubmissionForItsOwn() = runTest {
+    fun ambiguousPostConfirmsANewMatchingItemFromReadBackWithoutReplaying() = runTest {
         var desktopWrote = false
         val fixture = WireFixture { request ->
             when (request.route) {
@@ -136,8 +136,70 @@ class CodexPlusContinuationTests {
         }
         try {
             val id = OpenCodeClient.liveValue.sendDeliveredPrompt(server(fixture), "t1", "same", OpenCodeDelivery.Steer)
-            assertEquals("desktop", id) // Documents the current false confirmation, not a successful delivery.
+            // The item may have been recorded before the response was lost; read-back confirms it
+            // and the ambiguous POST is never repeated.
+            assertEquals("desktop", id)
             assertEquals(1, fixture.httpRequests.count { it.route == "POST /api/threads/t1/messages" })
+        } finally { fixture.close() }
+    }
+
+    @Test
+    fun acceptedPostConfirmsADelayedDesktopEchoWithTrimmedOuterWhitespace() = runTest {
+        var posts = 0
+        var readsAfterPost = 0
+        val fixture = WireFixture { request ->
+            when (request.route) {
+                "GET /api/threads/t1" -> {
+                    val items = if (posts == 0) {
+                        ""
+                    } else {
+                        readsAfterPost++
+                        // Desktop trims the prompt; the item becomes visible only after a delay.
+                        if (readsAfterPost <= 2) "" else """{"id":"recorded-1","type":"userMessage","text":"hello there"}"""
+                    }
+                    Reply.Json(200, """{"ok":true,"data":{"threadId":"t1","turns":[{"turnId":"turn","items":[$items]}]}}""")
+                }
+                "POST /api/threads/t1/messages" -> {
+                    posts++
+                    Reply.Json(200, """{"ok":true,"data":{}}""")
+                }
+                else -> Reply.status(404)
+            }
+        }
+        try {
+            val id = OpenCodeClient.liveValue.sendDeliveredPrompt(
+                server(fixture), "t1", "  hello there \n", OpenCodeDelivery.Steer,
+            )
+            assertEquals("recorded-1", id)
+            assertEquals(1, posts)
+            assertEquals(3, readsAfterPost)
+        } finally { fixture.close() }
+    }
+
+    @Test
+    fun acceptedPostWhoseEchoNeverArrivesIsUnconfirmedAndNeverReplayed() = runTest {
+        var posts = 0
+        var readsAfterPost = 0
+        val fixture = WireFixture { request ->
+            when (request.route) {
+                "GET /api/threads/t1" -> {
+                    if (posts > 0) readsAfterPost++
+                    Reply.Json(200, """{"ok":true,"data":{"threadId":"t1","turns":[{"turnId":"turn","items":[]}]}}""")
+                }
+                "POST /api/threads/t1/messages" -> {
+                    posts++
+                    Reply.Json(200, """{"ok":true,"data":{}}""")
+                }
+                else -> Reply.status(404)
+            }
+        }
+        try {
+            val error = clientError {
+                OpenCodeClient.liveValue.sendDeliveredPrompt(server(fixture), "t1", "lost echo", OpenCodeDelivery.Steer)
+            }
+            assertEquals(409, error.statusCode)
+            assertEquals(1, posts)
+            assertTrue("polled ${readsAfterPost} times", readsAfterPost >= 21)
         } finally { fixture.close() }
     }
 

@@ -187,13 +187,15 @@ object CodexPlusAdapter {
             ),
         )
         val failures = mutableListOf<OpenCodeClientError>()
+        val pinnedOrigins = link.pinnedOrigins.toSet()
         for (origin in link.redeemOrigins) {
             val anonymous = OpenCodeServer(
                 url = origin,
                 username = "opencode",
                 password = "",
                 protocol = OpenCodeProtocol.CodexPlus,
-                certificateFingerprint = link.fingerprint,
+                // Public OpenTunnel/Cloudflare origins have no pin and keep system TLS checks.
+                certificateFingerprint = link.fingerprint.takeIf { origin in pinnedOrigins },
             )
             val data = try {
                 codexPlusRequest(
@@ -222,15 +224,18 @@ object CodexPlusAdapter {
             val role = device?.fieldString("role")?.takeIf { it in setOf("view", "message", "full") } ?: "view"
             // A new pairing credential must never reuse stream baselines from a previous one.
             synchronized(threadSyncLock) { threadSyncBaselines.clear() }
+            val pinned = link.pinnedOrigins.filter { it in link.redeemOrigins }
             return OpenCodeServer(
                 url = origin,
                 username = "opencode",
                 password = token,
-                // The other listed addresses stay as failover: each request applies the link's pin.
+                // The other listed addresses stay as failover. Only the link's direct LAN/tailnet
+                // origins carry its pin; public tunnel origins use the system CA and hostname.
                 alternateURLs = link.redeemOrigins.filter { it != origin },
                 name = link.name?.trimmedWhitespace()?.ifEmpty { null } ?: deviceName,
                 protocol = OpenCodeProtocol.CodexPlus,
-                certificateFingerprint = link.fingerprint,
+                certificateFingerprint = link.fingerprint.takeIf { pinned.isNotEmpty() },
+                pinnedURLs = pinned,
                 codexPlusRole = role,
             )
         }
@@ -424,11 +429,11 @@ object CodexPlusAdapter {
         val items = feed.turns.subList(start, end).flatMap { transcriptItems(it, key = key) }
         val next = when {
             start > 0 -> encodeHistoryCursor(HistoryCursor(feed.before, feed.earlier, start))
-            feed.earlierCursor != null -> {
-                // A desktop `earlierCursor` is sent back with the anchor it was issued for.
-                val anchor = if (feed.earlier != null) feed.before else feed.turns.first().id
-                encodeHistoryCursor(HistoryCursor(anchor, feed.earlierCursor))
-            }
+            feed.earlierCursor != null ->
+                // Each desktop `earlierCursor` is bound to the oldest turn on the page that issued
+                // it. After an older page is fetched, that is this batch's first turn, not the
+                // previous page's `before` anchor.
+                encodeHistoryCursor(HistoryCursor(feed.turns.first().id, feed.earlierCursor))
             feed.truncatedTurns > 0 -> encodeHistoryCursor(HistoryCursor(feed.turns.first().id, null))
             else -> null
         }
@@ -900,27 +905,33 @@ object CodexPlusAdapter {
         // A failed snapshot happens before any POST: the prompt was never sent.
         val key = sessionKey(server, sessionID)
         val previousIDs = userMessageIDs(requestThreadView(server, sessionID), key)
-        val failure: OpenCodeClientError? = try {
+        try {
             sendText(server, sessionID, text)
-            null
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: OpenCodeClientError) {
             // A failure that cannot have reached the desktop is reported as it is: retrying it
             // is safe. Only an ambiguous outcome needs the read-back below.
             if (!error.mayHaveReachedServer) throw error
-            error
         }
-        val view = try {
-            requestThreadView(server, sessionID)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: OpenCodeClientError) {
-            throw promptSendUnconfirmed()
+        // A 200 means the desktop accepted the prompt, but its user item can become visible a few
+        // hundred milliseconds later. Poll only the read side. The POST is never replayed.
+        repeat(PROMPT_CONFIRMATION_POLLS) { poll ->
+            val view = try {
+                requestThreadView(server, sessionID)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: OpenCodeClientError) {
+                throw promptSendUnconfirmed()
+            }
+            // A new matching item confirms the prompt landed, including after an interrupted POST
+            // whose response was lost. The POST itself is never replayed, so an identical prompt
+            // written concurrently on the desktop can at worst be attributed to this send; it is
+            // never duplicated by this client.
+            findNewUserMessageID(view, text, previousIDs, key)?.let { return it }
+            if (poll + 1 < PROMPT_CONFIRMATION_POLLS) delay(PROMPT_CONFIRMATION_DELAY)
         }
-        findNewUserMessageID(view, text, previousIDs, key)?.let { return it }
-        if (failure != null) throw promptSendUnconfirmed()
-        throw OpenCodeClientError("The Codex++ thread did not record the prompt.", statusCode = 404)
+        throw promptSendUnconfirmed()
     }
 
     private fun userMessageIDs(view: ThreadView, key: String): Set<String> {
@@ -937,7 +948,7 @@ object CodexPlusAdapter {
     private fun findNewUserMessageID(view: ThreadView, text: String, previousIDs: Set<String>, key: String): String? {
         for (turn in view.turns.asReversed()) {
             for ((index, raw) in turn.items.withIndex().reversed()) {
-                if (raw.fieldString("type") !in USER_MESSAGE_TYPES || raw.fieldString("text") != text) continue
+                if (raw.fieldString("type") !in USER_MESSAGE_TYPES || raw.fieldString("text")?.trim() != text.trim()) continue
                 val id = itemID(turn, index, raw, key)
                 if (id !in previousIDs) return id
             }
@@ -1041,7 +1052,9 @@ object CodexPlusAdapter {
                 val initialChanges = codexPlusRequest(server, "GET", "/api/changes") as? JsonObject
                     ?: throw OpenCodeClientError("The server returned an invalid Codex++ change response.")
                 val nextCursor = initialChanges.fieldString("cursor") ?: cursor
-                previous = requestThreadPage(server).rows.associateBy { it.session.id }
+                // Deletion is inferred by diffing snapshots, so the snapshot must cover every
+                // thread-list page; an unseen row on page 2 is not a deleted thread.
+                previous = requestAllThreadRows(server).associateBy { it.session.id }
                 // Commit only after the matching thread snapshot was read successfully.
                 cursor = nextCursor
                 emit(OpenCodeServerEvent.Connected)
@@ -1064,8 +1077,7 @@ object CodexPlusAdapter {
                 cursor = nextCursor
                 continue
             }
-            val nextPage = requestThreadPage(server)
-            val next = nextPage.rows.associateBy { it.session.id }
+            val next = requestAllThreadRows(server).associateBy { it.session.id }
             // Changed polls also refresh pending approvals through the existing attention path.
             // The change cursor is committed only after this reconciliation has succeeded.
             emit(OpenCodeServerEvent.AttentionChanged(null))
@@ -1137,6 +1149,27 @@ object CodexPlusAdapter {
             ThreadRow(raw, session, raw.fieldString("status") == "active")
         }
         return ThreadPage(rows, data.fieldString("nextCursor")?.takeIf { it.isNotEmpty() })
+    }
+
+    /**
+     * Every thread-list row across all pages. Used where the caller diffs snapshots (deletion,
+     * renames, execution state); a single page is only a window of the full list.
+     */
+    private suspend fun requestAllThreadRows(server: OpenCodeServer, query: String? = null): List<ThreadRow> {
+        val rows = LinkedHashMap<String, ThreadRow>()
+        val seenCursors = HashSet<String>()
+        var cursor: String? = null
+        var pages = 0
+        while (true) {
+            val page = requestThreadPage(server, query = query, cursor = cursor)
+            for (row in page.rows) rows[row.session.id] = row
+            val next = page.nextCursor?.takeIf { it.isNotEmpty() } ?: break
+            if (!seenCursors.add(next) || ++pages > MAX_THREAD_LIST_PAGES) {
+                throw OpenCodeClientError("Codex++ repeated a thread-list page cursor.")
+            }
+            cursor = next
+        }
+        return rows.values.toList()
     }
 
     /**
@@ -1550,9 +1583,12 @@ object CodexPlusAdapter {
     private const val COMMAND_APPROVAL = "item/commandExecution/requestApproval"
     private const val FILE_CHANGE_APPROVAL = "item/fileChange/requestApproval"
     private const val THREAD_SYNC_BASELINES = 8
+    private const val MAX_THREAD_LIST_PAGES = 1000
     private const val HISTORY_FEED_LIMIT = 3
     private const val HISTORY_ITEM_BUDGET = 40
     private const val PROMPT_ALIAS_LIMIT = 512
+    private const val PROMPT_CONFIRMATION_POLLS = 21
+    private val PROMPT_CONFIRMATION_DELAY = 200.milliseconds
 }
 
 private fun JsonObject.fieldString(name: String): String? =

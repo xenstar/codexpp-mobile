@@ -29,6 +29,11 @@ data class OpenCodePairingLink(
     val protocol: OpenCodeProtocol = OpenCodeProtocol.OpenCode,
     /** SHA-256 certificate pin from a Codex++ LAN link, lowercase hex without colons. */
     val fingerprint: String? = null,
+    /**
+     * The subset of origins reached through the public OpenTunnel/Cloudflare entry (`cf`).
+     * They never use [fingerprint]: public TLS is verified with the system CA and hostname.
+     */
+    val publicOrigins: List<String> = emptyList(),
 ) {
     /** Every address to redeem at, in listed order, deduplicated. */
     val candidateOrigins: List<String> get() = (listOf(origin) + alternateOrigins).distinct()
@@ -36,8 +41,16 @@ data class OpenCodePairingLink(
     /** Validate even links constructed by callers rather than decoded from a QR code. */
     fun validatedCodexPlus(): OpenCodePairingLink? {
         if (protocol != OpenCodeProtocol.CodexPlus) return null
-        return validatedLink(Payload(code, candidateOrigins, name, protocol, fingerprint))
+        return validatedLink(Payload(code, candidateOrigins, name, protocol, fingerprint, publicOrigins))
     }
+
+    /** Origins the pairing link's certificate pin applies to; never a public tunnel origin. */
+    val pinnedOrigins: List<String>
+        get() {
+            if (fingerprint == null) return emptyList()
+            val public = publicOrigins.map(::originDedupKey).toSet()
+            return candidateOrigins.filter { originDedupKey(it) !in public }
+        }
 
     /**
      * A custom-scheme deep link that opens the app without a web preview fetching (and
@@ -50,6 +63,7 @@ data class OpenCodePairingLink(
                 candidateOrigins.forEach { add("url" to it) }
                 if (protocol == OpenCodeProtocol.CodexPlus) add("protocol" to "codexplus")
                 fingerprint?.let { add("fp" to it) }
+                publicOrigins.forEach { add("cf" to it) }
                 name?.let { add("name" to it) }
             }
             return "opencode-ios://pair?" + items.joinToString("&") {
@@ -74,21 +88,31 @@ data class OpenCodePairingLink(
         get() {
             val origins = redeemOrigins
             val first = origins.firstOrNull() ?: return this
-            return OpenCodePairingLink(first, code, origins.drop(1), name, protocol, fingerprint)
+            return OpenCodePairingLink(
+                first,
+                code,
+                origins.drop(1),
+                name,
+                protocol,
+                fingerprint,
+                publicOrigins.filter { it in origins },
+            )
         }
 
     /** The unauthenticated server descriptor for this link's reachable addresses. */
     val server: OpenCodeServer
         get() {
             val candidates = redeemOrigins
+            val pinned = if (protocol == OpenCodeProtocol.CodexPlus) pinnedOrigins.filter { it in candidates } else emptyList()
             return OpenCodeServer(
                 url = candidates[0],
                 username = "opencode",
                 password = "",
-                alternateURLs = if (protocol == OpenCodeProtocol.CodexPlus) emptyList() else candidates.drop(1),
+                alternateURLs = candidates.drop(1),
                 name = name,
                 protocol = protocol,
-                certificateFingerprint = fingerprint,
+                certificateFingerprint = fingerprint?.takeIf { protocol == OpenCodeProtocol.CodexPlus && pinned.isNotEmpty() },
+                pinnedURLs = pinned,
             )
         }
 
@@ -249,13 +273,14 @@ data class OpenCodePairingLink(
             val name: String? = null,
             val protocol: OpenCodeProtocol = OpenCodeProtocol.OpenCode,
             val fingerprint: String? = null,
+            val publicOrigins: List<String> = emptyList(),
         )
 
         private fun decodePayload(text: String): Payload? {
             val payload = try { WireJson.decodeFromString(Payload.serializer(), text) } catch (_: Exception) { return null }
             if (payload.protocol == OpenCodeProtocol.CodexPlus) {
                 val fields = try { WireJson.parseToJsonElement(text) as? JsonObject } catch (_: Exception) { null } ?: return null
-                if (fields.keys.any { it !in setOf("code", "urls", "name", "protocol", "fingerprint") }) return null
+                if (fields.keys.any { it !in setOf("code", "urls", "name", "protocol", "fingerprint", "publicOrigins") }) return null
             }
             if (!isCode(payload.code)) return null
             return payload
@@ -276,6 +301,7 @@ data class OpenCodePairingLink(
             var linkName: String? = null
             var rawProtocol: String? = null
             var rawFingerprint: String? = null
+            val rawPublicOrigins = mutableListOf<String>()
             for ((name, value) in queryItems) {
                 when (name.lowercase()) {
                     "code" -> {
@@ -310,6 +336,10 @@ data class OpenCodePairingLink(
                         if (rawFingerprint != null || value.isNullOrEmpty()) return null
                         rawFingerprint = value
                     }
+                    "cf" -> {
+                        if (value.isNullOrEmpty()) return null
+                        rawPublicOrigins += value
+                    }
                     // Reject credential-bearing (`username`, `password`, `token`) or unknown parameters.
                     else -> return null
                 }
@@ -323,7 +353,7 @@ data class OpenCodePairingLink(
                 else -> return null
             }
             val fingerprint = if (rawFingerprint == null) null else normalizedFingerprint(rawFingerprint) ?: return null
-            return Payload(code, rawURLs, linkName, protocol, fingerprint)
+            return Payload(code, rawURLs, linkName, protocol, fingerprint, rawPublicOrigins)
         }
 
         private fun isCodexPlusPairingLink(text: String): Boolean {
@@ -338,7 +368,8 @@ data class OpenCodePairingLink(
         /**
          * A Codex++ remote-control link:
          * `https://<address>/#pair=<code>&fp=<sha256>&alt=<host,host>&net=<id>&ticket=<proof>&cf=<host>`.
-         * Tunnel fields are accepted and ignored; the code and pin are never logged.
+         * `cf` names the public OpenTunnel/Cloudflare host and is never given the LAN `fp` pin;
+         * `net`/`ticket` are accepted and ignored. The code and pin are never logged.
          */
         private fun decodeCodexPlusLink(text: String): OpenCodePairingLink? {
             val link = UrlParts.parse(text) ?: return null
@@ -351,6 +382,7 @@ data class OpenCodePairingLink(
             var rawPair: String? = null
             var rawFingerprint: String? = null
             var rawAlternates: String? = null
+            var rawPublicHost: String? = null
             for ((name, value) in items) {
                 when (name.lowercase()) {
                     "pair" -> {
@@ -365,7 +397,11 @@ data class OpenCodePairingLink(
                         if (rawAlternates != null) return null
                         rawAlternates = value
                     }
-                    "net", "ticket", "cf" -> Unit
+                    "cf" -> {
+                        if (rawPublicHost != null || value.isNullOrEmpty()) return null
+                        rawPublicHost = value
+                    }
+                    "net", "ticket" -> Unit
                     else -> return null
                 }
             }
@@ -381,7 +417,21 @@ data class OpenCodePairingLink(
                 val port = link.port?.let { ":$it" }.orEmpty()
                 normalizedOrigin("https://$host$port") ?: return null
             }.distinct().filter { it != primary }
-            return OpenCodePairingLink(primary, code, alternateOrigins, protocol = OpenCodeProtocol.CodexPlus, fingerprint = fingerprint)
+            val publicOrigin = rawPublicHost?.let { host ->
+                // `cf` is a bare public hostname: no scheme, port, path, credentials or whitespace.
+                if (host.any { it.isWhitespace() || it in "/?#@:," }) return null
+                normalizedOrigin("https://$host") ?: return null
+            }
+            val publicOrigins = listOfNotNull(publicOrigin)
+            val allAlternates = (alternateOrigins + publicOrigins).distinct().filter { it != primary }
+            return OpenCodePairingLink(
+                primary,
+                code,
+                allAlternates,
+                protocol = OpenCodeProtocol.CodexPlus,
+                fingerprint = fingerprint,
+                publicOrigins = publicOrigins,
+            )
         }
 
         /** One malformed address rejects the whole code. A blank name counts as none. */
@@ -391,7 +441,10 @@ data class OpenCodePairingLink(
             } else listed.code
             val addresses = listed.urls.map(::normalizedOrigin)
             if (addresses.isEmpty() || addresses.any { it == null }) return null
-            val origins = addresses.filterNotNull().distinct()
+            val publicAddresses = listed.publicOrigins.map(::normalizedOrigin)
+            if (publicAddresses.any { it == null }) return null
+            val publicOrigins = publicAddresses.filterNotNull().distinct()
+            val origins = (addresses.filterNotNull() + publicOrigins).distinct()
             val name = listed.name?.trimmedWhitespace()?.ifEmpty { null }
             if (listed.protocol == OpenCodeProtocol.CodexPlus && origins.any { !it.startsWith("https://") }) return null
             // A Codex++ pin stored in a JSON payload must be as well-formed as one from a link.
@@ -400,7 +453,15 @@ data class OpenCodePairingLink(
                 listed.fingerprint == null -> null
                 else -> normalizedFingerprint(listed.fingerprint) ?: return null
             }
-            return OpenCodePairingLink(origins[0], code, origins.drop(1), name, listed.protocol, fingerprint)
+            return OpenCodePairingLink(
+                origins[0],
+                code,
+                origins.drop(1),
+                name,
+                listed.protocol,
+                fingerprint,
+                publicOrigins,
+            )
         }
 
         private fun decodeLink(text: String): OpenCodePairingLink? {
