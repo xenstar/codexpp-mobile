@@ -117,13 +117,21 @@ internal suspend fun codexPlusRequest(
         logCodexPlusFailure(method, path, elapsedMillis(startedAt), status = null, detail = codexPlusDiagnosticDetail(error))
         throw clientError
     }
+    val responseBytes = response.body.size.toLong()
 
     // Callers (session effects) run on the main dispatcher and a thread view can be megabytes, so
     // decoding and parsing never happen there.
     val parsed = try {
         withContext(Dispatchers.Default) { parseObject(response.body.decodeToString(), allowEmpty) }
     } catch (error: IOException) {
-        logCodexPlusFailure(method, path, elapsedMillis(startedAt), response.code, codexPlusDiagnosticDetail(error))
+        logCodexPlusFailure(
+            method,
+            path,
+            elapsedMillis(startedAt),
+            response.code,
+            codexPlusDiagnosticDetail(error),
+            bytes = responseBytes,
+        )
         throw transportError(error, TransportFailure.of(error, url, ServerContact.shared))
     }
     val root = parsed.root
@@ -135,6 +143,7 @@ internal suspend fun codexPlusRequest(
             elapsedMillis(startedAt),
             response.code,
             safeRemoteMessage(envelopeError) ?: "http_${response.code}",
+            bytes = responseBytes,
         )
         // The desktop may have tightened or widened this phone's role since the last pairing/health
         // read. Refresh once so the next local permission check uses the new role.
@@ -149,7 +158,14 @@ internal suspend fun codexPlusRequest(
     if (root == null || ok?.booleanOrNull != true) {
         val envelopeError = root?.string("error")
         if (envelopeError != null) {
-            logCodexPlusFailure(method, path, elapsedMillis(startedAt), response.code, safeRemoteMessage(envelopeError) ?: "rejected")
+            logCodexPlusFailure(
+                method,
+                path,
+                elapsedMillis(startedAt),
+                response.code,
+                safeRemoteMessage(envelopeError) ?: "rejected",
+                bytes = responseBytes,
+            )
             throw OpenCodeClientError(
                 message = safeRemoteMessage(envelopeError) ?: "Codex++ rejected the request.",
                 statusCode = response.code.takeIf { it != 200 },
@@ -161,6 +177,7 @@ internal suspend fun codexPlusRequest(
             elapsedMillis(startedAt),
             response.code,
             if (root == null) parsed.failure ?: "invalid_response" else "rejected_without_error",
+            bytes = responseBytes,
         )
         throw OpenCodeClientError("The server did not return a Codex++ response.", statusCode = response.code)
     }
@@ -320,6 +337,7 @@ internal suspend fun codexPlusBytes(
             response.code,
             safeRemoteMessage(envelopeError) ?: "http_${response.code}",
             source = source,
+            bytes = response.body.size.toLong(),
         )
         throw codexPlusStatusError(response.code, response.headers["Retry-After"], envelopeError)
     }

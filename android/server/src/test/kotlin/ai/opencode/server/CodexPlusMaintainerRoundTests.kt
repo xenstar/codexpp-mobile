@@ -129,12 +129,13 @@ class CodexPlusMaintainerRoundTests {
               ]}
             ]}]}}
         """.trimIndent()
+        val missingReply = """{"ok":false,"error":"图片不存在"}"""
         val fixture = WireFixture { request ->
             when (request.route) {
                 "GET /api/threads/t1" -> Reply.Json(200, body)
                 "GET /api/threads/t1/image" -> when (request.queryValue("path")) {
                     "C:\\work\\shot one.png", "C:/work/plain.jpg" -> Reply.Json(200, "image-bytes")
-                    else -> Reply.Json(404, """{"ok":false,"error":"图片不存在"}""")
+                    else -> Reply.Json(404, missingReply)
                 }
                 else -> Reply.status(404)
             }
@@ -191,6 +192,7 @@ class CodexPlusMaintainerRoundTests {
             assertTrue(line!!.contains("status=404"))
             assertTrue(line.contains("detail=图片不存在"))
             assertTrue(line.contains("source=user_attachment"))
+            assertTrue(line.contains("bytes=${missingReply.encodeToByteArray().size}"))
             assertFalse("thread ids must be redacted", line.contains("/api/threads/t1"))
             assertFalse("the local image path must not be logged", line.contains("missing.png"))
             assertFalse(line.contains("device-token"))
@@ -203,9 +205,10 @@ class CodexPlusMaintainerRoundTests {
 
     @Test
     fun failedViewLoadRecordsMethodPathDurationStatusAndServerErrorWithoutSecrets() = runTest {
+        val failureBody = """{"ok":false,"error":"desktop snapshot timed out"}"""
         val fixture = WireFixture { request ->
             when (request.route) {
-                "GET /api/threads/t1" -> Reply.Json(500, """{"ok":false,"error":"desktop snapshot timed out"}""")
+                "GET /api/threads/t1" -> Reply.Json(500, failureBody)
                 else -> Reply.status(404)
             }
         }
@@ -225,6 +228,7 @@ class CodexPlusMaintainerRoundTests {
             assertTrue(line.contains("elapsedMs="))
             assertTrue(line.contains("status=500"))
             assertTrue(line.contains("detail=desktop snapshot timed out"))
+            assertTrue(line.contains("bytes=${failureBody.encodeToByteArray().size}"))
             assertFalse(line.contains("device-token"))
             assertFalse(line.contains("secret"))
             assertFalse("query parameters must never be logged", line.contains("viewer=1"))
@@ -253,6 +257,7 @@ class CodexPlusMaintainerRoundTests {
             assertTrue(line.contains("elapsedMs="))
             assertTrue("timeout has no HTTP status", line.contains("status=-"))
             assertTrue("local exception type must be recorded: $line", line.contains("SocketTimeoutException"))
+            assertFalse("a transport timeout has no received response body: $line", line.contains("bytes="))
             assertFalse(line.contains("device-token"))
         } finally {
             fixture.close()
@@ -261,9 +266,10 @@ class CodexPlusMaintainerRoundTests {
 
     @Test
     fun malformedThreadJsonRecordsTheClientDecodeClassAndRedactedPath() = runTest {
+        val malformedBody = """{"ok":true,"data":"""
         val fixture = WireFixture { request ->
             when (request.route) {
-                "GET /api/threads/ses_private_123" -> Reply.Json(200, """{"ok":true,"data":""")
+                "GET /api/threads/ses_private_123" -> Reply.Json(200, malformedBody)
                 else -> Reply.status(404)
             }
         }
@@ -287,10 +293,49 @@ class CodexPlusMaintainerRoundTests {
             assertTrue(line.contains("elapsedMs="))
             assertTrue(line.contains("status=200"))
             assertTrue("decode exception class must be recorded: $line", line.contains("Exception"))
+            assertTrue(line.contains("bytes=${malformedBody.encodeToByteArray().size}"))
             assertFalse("must not collapse a decode failure to invalid_response", line.contains("detail=invalid_response"))
             assertFalse("thread id must be redacted", line.contains("ses_private_123"))
             assertFalse("query parameters must never be logged", line.contains("viewer=1"))
             assertFalse(line.contains("device-token"))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun rejectedEnvelopesRecordResponseBodyBytes() = runTest {
+        val errorBody = """{"ok":false,"error":"cached response is stale"}"""
+        val rejectedBody = """{"ok":false}"""
+        val fixture = WireFixture { request ->
+            when (request.route) {
+                "GET /api/threads/private_a" -> Reply.Json(200, errorBody)
+                "GET /api/threads/private_b" -> Reply.Json(200, rejectedBody)
+                else -> Reply.status(404)
+            }
+        }
+        try {
+            val started = Instant.now().minusSeconds(1)
+            assertTrue(
+                runCatching {
+                    codexPlusRequest(server(fixture), "GET", "/api/threads/private_a", timeout = 5.seconds)
+                }.exceptionOrNull() is OpenCodeClientError,
+            )
+            assertTrue(
+                runCatching {
+                    codexPlusRequest(server(fixture), "GET", "/api/threads/private_b", timeout = 5.seconds)
+                }.exceptionOrNull() is OpenCodeClientError,
+            )
+
+            val lines = AppLog.recentLines(started)
+                .filter { it.contains("codex++ request failed") && it.contains("path=/api/threads/:id") }
+            val withError = lines.lastOrNull { it.contains("detail=cached response is stale") }
+            val withoutError = lines.lastOrNull { it.contains("detail=rejected_without_error") }
+            assertNotNull("expected an envelope error diagnostic", withError)
+            assertNotNull("expected a rejected-without-error diagnostic", withoutError)
+            assertTrue(withError!!.contains("bytes=${errorBody.encodeToByteArray().size}"))
+            assertTrue(withoutError!!.contains("bytes=${rejectedBody.encodeToByteArray().size}"))
+            assertTrue(lines.none { it.contains("private_a") || it.contains("private_b") })
         } finally {
             fixture.close()
         }
