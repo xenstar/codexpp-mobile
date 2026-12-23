@@ -11,6 +11,8 @@ Connect an Android phone to a desktop running Codex++ so you can view and contin
 
 [中文](README.md) | [English](README.en.md)
 
+![Codex++ Mobile Android Beta banner](assets/social/codexpp-mobile-banner.png)
+
 </div>
 
 > **Beta warning**

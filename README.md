@@ -11,6 +11,8 @@
 
 [中文](README.md) | [English](README.en.md)
 
+![Codex++ Mobile Android Beta banner](assets/social/codexpp-mobile-banner.png)
+
 </div>
 
 > **测试版警告**
