@@ -3,6 +3,7 @@ package ai.opencode.server
 import ai.opencode.core.log.AppLog
 import ai.opencode.core.testing.TestIsolationRule
 import ai.opencode.server.codexpp.CodexPlusAdapter
+import ai.opencode.server.codexpp.codexPlusRequest
 import ai.opencode.server.codexpp.readCodexPlusThreadFrame
 import ai.opencode.server.model.OpenCodeDelivery
 import ai.opencode.server.model.OpenCodePendingInput
@@ -34,6 +35,7 @@ import org.junit.Test
 import java.time.Instant
 import java.util.Base64
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /** Maintainer-guided round 1: item projection, image route, diagnostics, sync, queue roles, send 200. */
 class CodexPlusMaintainerRoundTests {
@@ -147,6 +149,7 @@ class CodexPlusMaintainerRoundTests {
             assertFalse(first.isUnavailable)
             assertEquals("t1", first.codexPlusThreadID)
             assertEquals("C:\\work\\shot one.png", first.codexPlusPath)
+            assertEquals("user_attachment", first.codexPlusSource)
             assertEquals("image/png", first.mime)
             assertEquals("shot one.png", first.name)
 
@@ -177,14 +180,18 @@ class CodexPlusMaintainerRoundTests {
             // Missing images keep the HTTP status for the media layer, and the desktop's error
             // text is recorded in the diagnostics without leaking the image path query.
             val started = Instant.now().minusSeconds(1)
-            val missing = runCatching { CodexPlusAdapter.loadThreadImage(s, "t1", "C:/work/missing.png") }.exceptionOrNull()
+            val missing = runCatching {
+                CodexPlusAdapter.loadThreadImage(s, "t1", "C:/work/missing.png", "user_attachment")
+            }.exceptionOrNull()
             assertTrue(missing is OpenCodeClientError)
             assertEquals(404, (missing as OpenCodeClientError).statusCode)
             val line = AppLog.recentLines(started)
-                .lastOrNull { it.contains("codex++ request failed") && it.contains("path=/api/threads/t1/image") }
+                .lastOrNull { it.contains("codex++ request failed") && it.contains("path=/api/threads/:id/image") }
             assertNotNull("expected image failure diagnostics", line)
             assertTrue(line!!.contains("status=404"))
             assertTrue(line.contains("detail=图片不存在"))
+            assertTrue(line.contains("source=user_attachment"))
+            assertFalse("thread ids must be redacted", line.contains("/api/threads/t1"))
             assertFalse("the local image path must not be logged", line.contains("missing.png"))
             assertFalse(line.contains("device-token"))
         } finally {
@@ -212,7 +219,7 @@ class CodexPlusMaintainerRoundTests {
             assertEquals("view reads must tolerate the desktop's 30s call", 60.0, viewGet.timeoutInterval, 0.001)
 
             val line = AppLog.recentLines(started)
-                .lastOrNull { it.contains("codex++ request failed") && it.contains("path=/api/threads/t1") }
+                .lastOrNull { it.contains("codex++ request failed") && it.contains("path=/api/threads/:id") }
             assertNotNull("expected a structured failure line in AppLog.network", line)
             assertTrue(line!!.contains("method=GET"))
             assertTrue(line.contains("elapsedMs="))
@@ -240,12 +247,49 @@ class CodexPlusMaintainerRoundTests {
             assertTrue(error is OpenCodeClientError)
 
             val line = AppLog.recentLines(started)
-                .lastOrNull { it.contains("codex++ request failed") && it.contains("path=/api/threads/t2") }
+                .lastOrNull { it.contains("codex++ request failed") && it.contains("path=/api/threads/:id") }
             assertNotNull("expected a structured failure line for the timeout", line)
             assertTrue(line!!.contains("method=GET"))
             assertTrue(line.contains("elapsedMs="))
             assertTrue("timeout has no HTTP status", line.contains("status=-"))
             assertTrue("local exception type must be recorded: $line", line.contains("SocketTimeoutException"))
+            assertFalse(line.contains("device-token"))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test
+    fun malformedThreadJsonRecordsTheClientDecodeClassAndRedactedPath() = runTest {
+        val fixture = WireFixture { request ->
+            when (request.route) {
+                "GET /api/threads/ses_private_123" -> Reply.Json(200, """{"ok":true,"data":""")
+                else -> Reply.status(404)
+            }
+        }
+        try {
+            val started = Instant.now().minusSeconds(1)
+            val error = runCatching {
+                codexPlusRequest(
+                    server(fixture),
+                    "GET",
+                    "/api/threads/ses_private_123",
+                    query = listOf("viewer" to "1"),
+                    timeout = 5.seconds,
+                )
+            }.exceptionOrNull()
+            assertTrue(error is OpenCodeClientError)
+
+            val line = AppLog.recentLines(started)
+                .lastOrNull { it.contains("codex++ request failed") && it.contains("path=/api/threads/:id") }
+            assertNotNull("expected a structured decode failure line", line)
+            assertTrue(line!!.contains("method=GET"))
+            assertTrue(line.contains("elapsedMs="))
+            assertTrue(line.contains("status=200"))
+            assertTrue("decode exception class must be recorded: $line", line.contains("Exception"))
+            assertFalse("must not collapse a decode failure to invalid_response", line.contains("detail=invalid_response"))
+            assertFalse("thread id must be redacted", line.contains("ses_private_123"))
+            assertFalse("query parameters must never be logged", line.contains("viewer=1"))
             assertFalse(line.contains("device-token"))
         } finally {
             fixture.close()

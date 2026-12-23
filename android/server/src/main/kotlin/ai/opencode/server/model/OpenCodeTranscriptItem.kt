@@ -79,6 +79,8 @@ class OpenCodeImageAttachment(
     val isUnavailable: Boolean = false,
     val codexPlusThreadID: String? = null,
     val codexPlusPath: String? = null,
+    /** Diagnostic origin for path-backed Codex++ images, e.g. user_attachment or assistant_markdown. */
+    val codexPlusSource: String? = null,
 ) {
     val aspectRatio: Double?
         get() {
@@ -97,6 +99,7 @@ class OpenCodeImageAttachment(
         if (other.byteCount != byteCount || other.pixelWidth != pixelWidth || other.pixelHeight != pixelHeight) return false
         if (other.name != name || other.mime != mime) return false
         if (other.codexPlusThreadID != codexPlusThreadID || other.codexPlusPath != codexPlusPath) return false
+        if (other.codexPlusSource != codexPlusSource) return false
         if (other.data === data) return true
         if (other.data.size != data.size) return false
         if (data.size < 512) return other.data.contentEquals(data)

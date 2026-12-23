@@ -114,18 +114,19 @@ internal suspend fun codexPlusRequest(
                 connectionFailures = listOf(ConnectionFailureDetail(url, clientError, addresses)),
             )
         }
-        logCodexPlusFailure(method, path, elapsedMillis(startedAt), status = null, detail = localFailureDetail(error))
+        logCodexPlusFailure(method, path, elapsedMillis(startedAt), status = null, detail = codexPlusDiagnosticDetail(error))
         throw clientError
     }
 
     // Callers (session effects) run on the main dispatcher and a thread view can be megabytes, so
     // decoding and parsing never happen there.
-    val root = try {
+    val parsed = try {
         withContext(Dispatchers.Default) { parseObject(response.body.decodeToString(), allowEmpty) }
     } catch (error: IOException) {
-        logCodexPlusFailure(method, path, elapsedMillis(startedAt), response.code, localFailureDetail(error))
+        logCodexPlusFailure(method, path, elapsedMillis(startedAt), response.code, codexPlusDiagnosticDetail(error))
         throw transportError(error, TransportFailure.of(error, url, ServerContact.shared))
     }
+    val root = parsed.root
     if (response.code !in 200..299) {
         val envelopeError = root?.string("error")
         logCodexPlusFailure(
@@ -159,7 +160,7 @@ internal suspend fun codexPlusRequest(
             path,
             elapsedMillis(startedAt),
             response.code,
-            if (root == null) "invalid_response" else "rejected_without_error",
+            if (root == null) parsed.failure ?: "invalid_response" else "rejected_without_error",
         )
         throw OpenCodeClientError("The server did not return a Codex++ response.", statusCode = response.code)
     }
@@ -170,12 +171,17 @@ internal suspend fun codexPlusRequest(
     return data
 }
 
-private fun parseObject(text: String, allowEmpty: Boolean): JsonObject? {
-    if (text.isBlank()) return if (allowEmpty) JsonObject(emptyMap()) else null
+private data class ParsedCodexPlusObject(val root: JsonObject?, val failure: String? = null)
+
+private fun parseObject(text: String, allowEmpty: Boolean): ParsedCodexPlusObject {
+    if (text.isBlank()) {
+        return ParsedCodexPlusObject(if (allowEmpty) JsonObject(emptyMap()) else null)
+    }
     return try {
-        Json.parseToJsonElement(text) as? JsonObject
-    } catch (_: Exception) {
-        null
+        val root = Json.parseToJsonElement(text) as? JsonObject
+        ParsedCodexPlusObject(root, if (root == null) "non_object_response" else null)
+    } catch (error: Exception) {
+        ParsedCodexPlusObject(null, codexPlusDiagnosticDetail(error))
     }
 }
 
@@ -201,8 +207,8 @@ internal fun codexPlusStatusError(status: Int, retryAfter: String?, envelopeErro
 
 private fun elapsedMillis(startedAt: Long): Long = ((System.nanoTime() - startedAt) / 1_000_000).coerceAtLeast(0)
 
-/** Local exception class chain only: exception messages and addresses never enter the log. */
-private fun localFailureDetail(error: Throwable): String = buildList {
+/** Local exception class chain only: exception messages and addresses never enter the log. Public so media diagnostics use the same format. */
+fun codexPlusDiagnosticDetail(error: Throwable): String = buildList {
     var current: Throwable? = error
     var depth = 0
     while (current != null && depth < 4) {
@@ -213,16 +219,61 @@ private fun localFailureDetail(error: Throwable): String = buildList {
     }
 }.joinToString("<-")
 
+private val codexPlusThreadPath = Regex("""(/api/threads/)([^/?#\s]+)""")
+private val diagnosticUrl = Regex("""(?i)\b(?:https?|wss?)://[^\s"'<>]+""")
+private val diagnosticWindowsPath = Regex("""(?i)\b[A-Z]:\\[^\s"'<>]+""")
+private val diagnosticPrivateUnixPath = Regex("""(?<![\w])/(?:Users|home|root|var/folders)/[^\s"'<>]+""")
+private val diagnosticBearer = Regex("""(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+""")
+private val diagnosticSecretQuery = Regex("""(?i)\b(token|key|secret|code)=([^&\s"'<>]+)""")
+
+/** Removes query strings and replaces the thread id so a failure line is safe to share publicly. */
+internal fun sanitizeCodexPlusLogPath(path: String): String {
+    val withoutQuery = path.substringBefore('?').substringBefore('#')
+    return codexPlusThreadPath.replace(withoutQuery) { "${it.groupValues[1]}:id" }
+}
+
+private fun threadIDFromPath(path: String): String? =
+    codexPlusThreadPath.find(path.substringBefore('?').substringBefore('#'))?.groupValues?.get(2)
+
+/** Bounds and redacts server error text / close reasons before they enter the shareable ring buffer. */
+internal fun sanitizeCodexPlusLogText(raw: String?, threadID: String? = null): String? {
+    var text = raw?.trim()?.replace(Regex("\\s+"), " ") ?: return null
+    text = codexPlusThreadPath.replace(text) { "${it.groupValues[1]}:id" }
+    threadID?.trim()?.takeIf { it.isNotEmpty() }?.let { id ->
+        val escaped = Regex.escape(id)
+        text = Regex("""(?<![A-Za-z0-9_-])$escaped(?![A-Za-z0-9_-])""").replace(text, ":id")
+    }
+    text = diagnosticUrl.replace(text, "<url>")
+    text = diagnosticWindowsPath.replace(text, "<path>")
+    text = diagnosticPrivateUnixPath.replace(text, "<path>")
+    text = diagnosticBearer.replace(text, "Bearer <redacted>")
+    text = diagnosticSecretQuery.replace(text) { "${it.groupValues[1]}=<redacted>" }
+    return text.take(240).trim().ifEmpty { null }
+}
+
+private fun diagnosticSourceName(value: String?): String? =
+    value?.trim()?.take(40)?.filter { it.isLetterOrDigit() || it == '_' || it == '-' }?.ifEmpty { null }
+
 /**
  * Structured failure diagnostics for a Codex++ call. The path is stripped of any query string so
  * pairing tokens and image paths are never logged; detail is the bounded server error text or the
  * local exception class chain.
  */
-private fun logCodexPlusFailure(method: String, path: String, elapsedMs: Long, status: Int?, detail: String?) {
-    val cleanPath = path.substringBefore('?')
-    val cleanDetail = safeRemoteMessage(detail) ?: "-"
+private fun logCodexPlusFailure(
+    method: String,
+    path: String,
+    elapsedMs: Long,
+    status: Int?,
+    detail: String?,
+    source: String? = null,
+    bytes: Long? = null,
+) {
+    val cleanPath = sanitizeCodexPlusLogPath(path)
+    val cleanDetail = sanitizeCodexPlusLogText(detail, threadIDFromPath(path)) ?: "-"
+    val sourcePart = diagnosticSourceName(source)?.let { " source=$it" }.orEmpty()
+    val bytesPart = bytes?.let { " bytes=$it" }.orEmpty()
     AppLog.network.notice {
-        "codex++ request failed: method=$method path=$cleanPath elapsedMs=$elapsedMs status=${status ?: "-"} detail=$cleanDetail"
+        "codex++ request failed: method=$method path=$cleanPath elapsedMs=$elapsedMs status=${status ?: "-"} detail=$cleanDetail$sourcePart$bytesPart"
     }
 }
 
@@ -238,6 +289,7 @@ internal suspend fun codexPlusBytes(
     query: List<Pair<String, String>> = emptyList(),
     timeout: Duration = 60.seconds,
     maxBytes: Long = MAX_CODEX_PLUS_IMAGE_BYTES,
+    source: String? = null,
 ): ByteArray {
     val startedAt = System.nanoTime()
     val link = dependency(ServerLinkClient)
@@ -253,12 +305,12 @@ internal suspend fun codexPlusBytes(
             .newCall(builder.build())
             .awaitResponse()
     } catch (error: IOException) {
-        logCodexPlusFailure("GET", path, elapsedMillis(startedAt), null, localFailureDetail(error))
+        logCodexPlusFailure("GET", path, elapsedMillis(startedAt), null, codexPlusDiagnosticDetail(error), source = source)
         throw transportError(error, TransportFailure.of(error, url, ServerContact.shared))
     }
     if (response.code !in 200..299) {
         val envelope = withContext(Dispatchers.Default) {
-            runCatching { parseObject(response.body.decodeToString(), allowEmpty = false) }.getOrNull()
+            runCatching { parseObject(response.body.decodeToString(), allowEmpty = false).root }.getOrNull()
         }
         val envelopeError = envelope?.string("error")
         logCodexPlusFailure(
@@ -267,12 +319,21 @@ internal suspend fun codexPlusBytes(
             elapsedMillis(startedAt),
             response.code,
             safeRemoteMessage(envelopeError) ?: "http_${response.code}",
+            source = source,
         )
         throw codexPlusStatusError(response.code, response.headers["Retry-After"], envelopeError)
     }
     val bytes = response.body
     if (bytes.size.toLong() > maxBytes) {
-        logCodexPlusFailure("GET", path, elapsedMillis(startedAt), response.code, "image_too_large")
+        logCodexPlusFailure(
+            "GET",
+            path,
+            elapsedMillis(startedAt),
+            response.code,
+            "image_too_large",
+            source = source,
+            bytes = bytes.size.toLong(),
+        )
         throw OpenCodeClientError("The Codex++ image is too large to load on this phone.")
     }
     ServerContact.shared.heard(target.persistenceID, response.url)

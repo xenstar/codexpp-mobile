@@ -98,6 +98,7 @@ import androidx.media3.common.util.UnstableApi
 import ai.opencode.server.OpenCodeClientError
 import ai.opencode.server.OpenCodeServer
 import ai.opencode.server.codexpp.CodexPlusAdapter
+import ai.opencode.server.codexpp.codexPlusDiagnosticDetail
 import ai.opencode.server.model.AgentFileReference.Kind
 import androidx.compose.runtime.staticCompositionLocalOf
 import java.io.File
@@ -632,17 +633,41 @@ class FullscreenViewerFeature(
                 )))
             }
             Effect.run { send ->
+                val source = page.codexPlusSource ?: "unknown"
                 val loaded = try {
-                    val image = withContext(decodeContext) {
-                        val data = CodexPlusAdapter.loadThreadImage(codexServer, codexThreadID, codexPath)
-                        CachedImage.decoded(id, data, page.mediaHash)
+                    val data = withContext(decodeContext) {
+                        CodexPlusAdapter.loadThreadImage(codexServer, codexThreadID, codexPath, source)
                     }
-                    Action.MediaLoaded(id, image)
+                    var decodeError: Exception? = null
+                    val image = try {
+                        withContext(decodeContext) {
+                            CachedImage.decoded(id, data, page.mediaHash)
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        decodeError = error
+                        null
+                    }
+                    if (image != null) {
+                        Action.MediaLoaded(id, image)
+                    } else {
+                        AppLog.network.notice {
+                            "codex++ image open failed: stage=decode status=- exception=${decodeError?.let(::codexPlusDiagnosticDetail) ?: "-"} bytes=${data.size} source=$source"
+                        }
+                        Action.MediaLoaded(id, null)
+                    }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (error: OpenCodeClientError) {
+                    AppLog.network.notice {
+                        "codex++ image open failed: stage=fetch status=${error.statusCode ?: "-"} exception=${codexPlusDiagnosticDetail(error)} bytes=- source=$source"
+                    }
                     Action.MediaLoaded(id, null, unavailable = error.statusCode == 404 || error.statusCode == 400)
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    AppLog.network.notice {
+                        "codex++ image open failed: stage=fetch status=- exception=${codexPlusDiagnosticDetail(error)} bytes=- source=$source"
+                    }
                     Action.MediaLoaded(id, null)
                 }
                 send(loaded)

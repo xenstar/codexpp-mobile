@@ -100,6 +100,8 @@ data class TranscriptImagePreview(val id: String, val pages: List<Page>, val ser
         /** Codex++ attachments with a local desktop path fetch the original through the image route. */
         val codexPlusThreadID: String? = null,
         val codexPlusPath: String? = null,
+        /** Diagnostic origin for Codex++ images (user attachment, assistant Markdown, etc.). */
+        val codexPlusSource: String? = null,
         /** True once the original behind [codexPlusPath] is decoded, not just its cached thumbnail. */
         val hasDecodedCodexPlusOriginal: Boolean = false,
     ) {
@@ -178,6 +180,7 @@ data class TranscriptImagePreview(val id: String, val pages: List<Page>, val ser
                         labelIsPlaceholder = attachment.name == null,
                         codexPlusThreadID = attachment.codexPlusThreadID,
                         codexPlusPath = attachment.codexPlusPath,
+                        codexPlusSource = attachment.codexPlusSource,
                         hasDecodedCodexPlusOriginal = image != null && attachment.codexPlusPath != null,
                     )
                 },

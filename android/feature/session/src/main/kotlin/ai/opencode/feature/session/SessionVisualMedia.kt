@@ -96,13 +96,14 @@ object SessionVisualMedia {
             for ((index, image) in images.withIndex()) {
                 if (image.mediaHash == null && image.data.isEmpty() && !image.isUnavailable) continue
                 gallery.add(Page(image.id, null, image.name ?: localized(R.string.session_visual_image_page_label, label, index + 1, images.size), mediaHash = image.mediaHash,
-                    name = image.name, isUnavailable = image.isUnavailable, original = image.data.takeIf { it.isNotEmpty() }, labelIsPlaceholder = image.name == null))
+                    name = image.name, isUnavailable = image.isUnavailable, original = image.data.takeIf { it.isNotEmpty() }, labelIsPlaceholder = image.name == null,
+                    codexPlusSource = image.codexPlusSource))
             }
         }
-        fun appendFile(ref: AgentFileReference, occurrence: String? = null) {
+        fun appendFile(ref: AgentFileReference, occurrence: String? = null, source: String? = null) {
             val path = if (occurrence != null && ref.kind == AgentFileReference.Kind.Image) ref.target(directory)?.absolutePath else null
             val id = if (path != null && occurrence != null) AgentImageSighting(AgentImageKey(server.persistenceID, path), occurrence).mediaID else ref.zoomSourceID
-            filePage(AgentFileDestination(ref, directory), id)?.let(gallery::add)
+            filePage(AgentFileDestination(ref, directory), id)?.copy(codexPlusSource = source)?.let(gallery::add)
         }
         fun transcriptFile(file: OpenCodeTranscriptFile) {
             val ref = file.path?.let { AgentFileReference(it) } ?: file.mediaViewerReference
@@ -125,13 +126,21 @@ object SessionVisualMedia {
                 for (block in blocks) {
                     when (val kind = block.kind) {
                         is Kind.Files -> for (file in kind.files) {
-                            shownFile(file)?.let { appendFile(it, item.id) }
+                            shownFile(file)?.let { appendFile(it, item.id, source = "assistant_markdown") }
                         }
                         is Kind.Image -> {
                             val key = OpenCodeClient.markdownImageKey(server, directory, kind.source)
                             val local = AgentFileReference.fromLink(kind.source)?.let { filePage(AgentFileDestination(it, directory), key) }
-                            gallery.add(local ?: Page(key, null, kind.alt.ifEmpty { localized(R.string.session_visual_image) }, labelIsPlaceholder = kind.alt.isEmpty(),
-                                imageSource = SessionVisualImageSource.Markdown(kind.source, directory)))
+                            gallery.add(
+                                local?.copy(codexPlusSource = "assistant_markdown") ?: Page(
+                                    key,
+                                    null,
+                                    kind.alt.ifEmpty { localized(R.string.session_visual_image) },
+                                    labelIsPlaceholder = kind.alt.isEmpty(),
+                                    imageSource = SessionVisualImageSource.Markdown(kind.source, directory),
+                                    codexPlusSource = "assistant_markdown",
+                                ),
+                            )
                         }
                         is Kind.Mermaid -> gallery.add(Page("mermaid|${MermaidCacheKey(kind.source, theme).string}", null,
                             localized(R.string.session_visual_diagram_label, MermaidSyntax.diagramType(kind.source) ?: "Mermaid"), imageSource = SessionVisualImageSource.Diagram(kind.source, theme)))

@@ -1239,7 +1239,12 @@ object CodexPlusAdapter {
      * [OpenCodeClientError] with the HTTP status on failure so the media layer can tell a missing
      * image (404/400) from a transient failure.
      */
-    suspend fun loadThreadImage(server: OpenCodeServer, sessionID: String, path: String): ByteArray {
+    suspend fun loadThreadImage(
+        server: OpenCodeServer,
+        sessionID: String,
+        path: String,
+        source: String? = null,
+    ): ByteArray {
         if (sessionID.isBlank() || path.isBlank()) {
             throw OpenCodeClientError("This Codex++ image reference is incomplete.", statusCode = 404)
         }
@@ -1253,6 +1258,7 @@ object CodexPlusAdapter {
             path = "/api/threads/$sessionID/image",
             query = listOf("path" to path),
             timeout = 60.seconds,
+            source = source,
         )
     }
 
@@ -2036,6 +2042,7 @@ object CodexPlusAdapter {
                 isUnavailable = false,
                 codexPlusThreadID = threadID,
                 codexPlusPath = path,
+                codexPlusSource = "user_attachment",
             )
             inline != null -> OpenCodeImageAttachment(
                 id = "$id:image:$imageIndex",

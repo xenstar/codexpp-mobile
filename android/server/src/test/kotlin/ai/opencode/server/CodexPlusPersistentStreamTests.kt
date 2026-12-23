@@ -2,6 +2,7 @@ package ai.opencode.server
 
 import ai.opencode.core.dependencies.DependencyValues
 import ai.opencode.core.dependencies.asContextElement
+import ai.opencode.core.log.AppLog
 import ai.opencode.core.testing.TestIsolationRule
 import ai.opencode.server.codexpp.CodexPlusLiveTiming
 import ai.opencode.server.codexpp.CodexPlusLiveWait
@@ -27,6 +28,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -34,6 +36,7 @@ import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -260,6 +263,7 @@ class CodexPlusPersistentStreamTests {
 
     @Test
     fun deadConnectionReconnectsResumesAndAppliesDeltaAppend() = runTest {
+        val started = Instant.now().minusSeconds(1)
         val timing = CodexPlusLiveTiming(
             pingInterval = 40.milliseconds,
             deadAfter = 120.milliseconds,
@@ -288,6 +292,9 @@ class CodexPlusPersistentStreamTests {
             assertEquals("""{"ack":1}""", probe1.received.poll(2, TimeUnit.SECONDS))
             assertEquals("ping", probe1.received.poll(2, TimeUnit.SECONDS))
             assertEquals("""{"ack":2}""", probe2.received.poll(2, TimeUnit.SECONDS))
+            val logs = AppLog.recentLines(started)
+            assertNotNull("expected an ack-timeout diagnostic", logs.lastOrNull { it.contains("watchdog stale cause=ack_timeout") })
+            assertNotNull("expected the automatic reconnect to be recorded", logs.lastOrNull { it.contains("reconnect scheduled reason=transport") })
         } finally {
             live.close()
         }
@@ -330,6 +337,7 @@ class CodexPlusPersistentStreamTests {
 
     @Test
     fun closedReconnectFrameReconnectsAfterShortDelayAndResumes() = runTest {
+        val started = Instant.now().minusSeconds(1)
         val timing = CodexPlusLiveTiming(
             pingInterval = 10.seconds,
             deadAfter = 25.seconds,
@@ -357,6 +365,49 @@ class CodexPlusPersistentStreamTests {
             awaitUntil { live.latestAccepted()?.seq == 2 }
             assertStreamRequest(mock.takeRequest(5, TimeUnit.SECONDS)!!, have = "p1", resume = cursorFor(1), lastSeq = "1")
             assertEquals("""{"ack":2}""", probe2.received.poll(2, TimeUnit.SECONDS))
+            val logs = AppLog.recentLines(started)
+            assertNotNull("expected the server closed frame to be recorded", logs.lastOrNull { it.contains("server closed reconnect=true") })
+            assertNotNull("expected the automatic reconnect to be recorded", logs.lastOrNull { it.contains("reconnect scheduled reason=server_closed") })
+        } finally {
+            live.close()
+        }
+    }
+
+    @Test
+    fun closeFrameRecordsSanitizedCodeReasonAndReconnectDecision() = runTest {
+        val timing = CodexPlusLiveTiming(
+            pingInterval = 10.seconds,
+            deadAfter = 25.seconds,
+            reconnectDelay = 80.milliseconds,
+            errorDelay = 100.milliseconds,
+            transportDelay = 50.milliseconds,
+            maxBackoff = 200.milliseconds,
+        )
+        val started = Instant.now().minusSeconds(1)
+        val probe = SocketProbe()
+        probe.onMessage = { socket, text ->
+            if (text == """{"ack":1}""") {
+                socket.close(1001, "maintenance t1 https://public.example/private")
+            }
+        }
+        val (response, _) = upgrade(probe) { it.send(viewFrame("Hel", "p1")) }
+        mock.enqueue(response)
+        val live = newLive(codex(), timing = timing)
+        live.start()
+        try {
+            assertTrue(live.firstResult() is CodexPlusLiveWait.Accepted)
+            awaitUntil {
+                AppLog.recentLines(started).any {
+                    it.contains("transport closed source=close_frame code=1001") &&
+                        it.contains("reason=maintenance :id <url>")
+                }
+            }
+            awaitUntil {
+                AppLog.recentLines(started).any { it.contains("reconnect scheduled reason=transport") }
+            }
+            val line = AppLog.recentLines(started).last { it.contains("transport closed source=close_frame") }
+            assertFalse("thread id must be redacted from close reason", line.contains("t1"))
+            assertFalse("public host must be redacted from close reason", line.contains("public.example"))
         } finally {
             live.close()
         }

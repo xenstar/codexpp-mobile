@@ -1,6 +1,7 @@
 package ai.opencode.feature.media
 
 import ai.opencode.core.dependencies.withDependencies
+import ai.opencode.core.log.AppLog
 import ai.opencode.core.store.TestStore
 import ai.opencode.core.testing.TestIsolationRule
 import ai.opencode.server.OpenCodeProtocol
@@ -25,6 +26,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.time.Instant
 
 /** Path-backed Codex++ images must fetch their original even when only a thumbnail is cached. */
 @RunWith(RobolectricTestRunner::class)
@@ -75,6 +77,7 @@ class CodexPlusImageViewerTests {
         mime = "image/png",
         codexPlusThreadID = "t1",
         codexPlusPath = "C:/work/diagram.png",
+        codexPlusSource = "user_attachment",
     )
 
     private fun FullscreenViewerFeature.State.withTestPage(
@@ -153,6 +156,7 @@ class CodexPlusImageViewerTests {
     fun aPathBackedPageWithNoPreviewStillLoadsAndA404BecomesUnavailable() = runTest {
         val wire = fixture(status = 404, body = ByteArray(0))
         try {
+            val started = Instant.now().minusSeconds(1)
             val cache = DecodedImageCache()
             val s = server(wire)
             val preview = withDependencies({ this[DecodedImageCache] = cache }) {
@@ -186,6 +190,56 @@ class CodexPlusImageViewerTests {
             assertTrue(page.isUnavailable)
             assertFalse(page.loadFailed)
             assertEquals("Bearer device-token", wire.requests.single().header("Authorization"))
+            val line = AppLog.recentLines(started)
+                .lastOrNull { it.contains("codex++ request failed") && it.contains("path=/api/threads/:id/image") }
+            assertNotNull("expected a sanitized image request failure", line)
+            assertTrue(line!!.contains("status=404"))
+            assertTrue(line.contains("source=user_attachment"))
+            assertFalse(line.contains("/api/threads/t1"))
+            assertFalse(line.contains("device-token"))
+            store.finish()
+        } finally {
+            wire.close()
+        }
+    }
+
+    @Test
+    fun anUndecodableFetchedImageLogsStageBytesAndSource() = runTest {
+        val wire = fixture(status = 200, body = "not-an-image".toByteArray())
+        try {
+            val started = Instant.now().minusSeconds(1)
+            val cache = DecodedImageCache()
+            val s = server(wire)
+            val preview = withDependencies({ this[DecodedImageCache] = cache }) {
+                TranscriptImagePreview.fromAttachments(listOf(attachment()), "img-1", "Attached image", s)
+            }!!
+            val store = TestStore(FullscreenViewerFeature.State(preview), FullscreenViewerFeature(), this) {
+                this[DecodedImageCache] = cache
+            }
+            store.send(FullscreenViewerFeature.Action.SaveTapped)
+            store.send(FullscreenViewerFeature.Action.ShareTapped())
+            store.send(FullscreenViewerFeature.Action.Task)
+
+            var loaded: FullscreenViewerFeature.Action.MediaLoaded? = null
+            withContext(Dispatchers.Default.limitedParallelism(1)) {
+                store.receive({ action ->
+                    if (action is FullscreenViewerFeature.Action.MediaLoaded) {
+                        loaded = action
+                        true
+                    } else false
+                }) { state -> state.mediaLoaded(loaded!!) }
+            }
+
+            val page = store.state.preview.pages.single()
+            assertEquals(null, page.image)
+            assertTrue(page.loadFailed)
+            val line = AppLog.recentLines(started).lastOrNull { it.contains("codex++ image open failed") }
+            assertNotNull("expected a full-screen image failure line", line)
+            assertTrue(line!!.contains("stage=decode"))
+            assertTrue(line.contains("bytes=${"not-an-image".length}"))
+            assertTrue(line.contains("source=user_attachment"))
+            assertFalse(line.contains("C:/work/diagram.png"))
+            assertFalse(line.contains("device-token"))
             store.finish()
         } finally {
             wire.close()

@@ -134,6 +134,7 @@ internal class CodexPlusThreadLive(
             }
             when (end.kind) {
                 EndKind.AUTH -> {
+                    AppLog.network.info { "codex++ live thread: reconnect disabled reason=auth" }
                     val error = end.error ?: OpenCodeClientError(
                         localized(R.string.server_error_credentials_rejected),
                         statusCode = 401,
@@ -144,6 +145,7 @@ internal class CodexPlusThreadLive(
                     return
                 }
                 EndKind.UNSUPPORTED -> {
+                    AppLog.network.info { "codex++ live thread: reconnect disabled reason=unsupported" }
                     finishUnsupported()
                     return
                 }
@@ -151,18 +153,37 @@ internal class CodexPlusThreadLive(
                     if (end.hadBaseline) {
                         // Drop the stale cursor and ask the server for a fresh view without resume.
                         baseline.set(null)
+                        AppLog.network.info {
+                            "codex++ live thread: reconnect scheduled reason=frame_mismatch delayMs=${timing.reconnectDelay.inWholeMilliseconds}"
+                        }
                         delay(timing.reconnectDelay)
                     } else {
                         // The server answered a no-resume request with another unusable frame;
                         // stop instead of reconnecting in a loop and let the adapter use HTTP.
+                        AppLog.network.info { "codex++ live thread: reconnect disabled reason=unusable_frame" }
                         finishUnsupported()
                         return
                     }
                 }
-                EndKind.RECONNECT -> delay(end.delay ?: timing.reconnectDelay)
-                EndKind.BACKOFF -> delay(end.delay ?: timing.errorDelay)
+                EndKind.RECONNECT -> {
+                    val scheduled = end.delay ?: timing.reconnectDelay
+                    AppLog.network.info {
+                        "codex++ live thread: reconnect scheduled reason=server_closed delayMs=${scheduled.inWholeMilliseconds}"
+                    }
+                    delay(scheduled)
+                }
+                EndKind.BACKOFF -> {
+                    val scheduled = end.delay ?: timing.errorDelay
+                    AppLog.network.info {
+                        "codex++ live thread: reconnect scheduled reason=server_error delayMs=${scheduled.inWholeMilliseconds}"
+                    }
+                    delay(scheduled)
+                }
                 EndKind.TRANSPORT -> {
                     val next = if (end.acceptedAny) timing.transportDelay else backoff
+                    AppLog.network.info {
+                        "codex++ live thread: reconnect scheduled reason=transport delayMs=${next.inWholeMilliseconds}"
+                    }
                     delay(next)
                     if (!end.acceptedAny) {
                         backoff = minOf(backoff * 2, timing.maxBackoff)
@@ -212,11 +233,11 @@ internal class CodexPlusThreadLive(
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 closeNormally(webSocket)
-                if (loggedClosed.compareAndSet(false, true)) events.trySend(SocketEvent.Closed)
+                if (loggedClosed.compareAndSet(false, true)) events.trySend(SocketEvent.Closed(code, reason))
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (loggedClosed.compareAndSet(false, true)) events.trySend(SocketEvent.Closed)
+                if (loggedClosed.compareAndSet(false, true)) events.trySend(SocketEvent.Closed(code, reason))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -238,13 +259,14 @@ internal class CodexPlusThreadLive(
             val heartbeat = launch {
                 while (isActive && !stopped.get()) {
                     delay(timing.pingInterval)
-                    if (System.nanoTime() - lastDownstream.get() > timing.deadAfter.inWholeNanoseconds) {
-                        events.trySend(SocketEvent.Stale)
+                    val idleMs = (System.nanoTime() - lastDownstream.get()) / 1_000_000
+                    if (idleMs > timing.deadAfter.inWholeMilliseconds) {
+                        events.trySend(SocketEvent.Stale("ack_timeout", idleMs))
                         runCatching { socket.cancel() }
                         break
                     }
                     if (!socket.send("ping")) {
-                        events.trySend(SocketEvent.Stale)
+                        events.trySend(SocketEvent.Stale("ping_send_failed", idleMs))
                         break
                     }
                 }
@@ -347,16 +369,21 @@ internal class CodexPlusThreadLive(
                                 }
                             }
                         }
-                        SocketEvent.Closed -> {
-                            AppLog.network.info { "codex++ live thread: transport closed" }
+                        is SocketEvent.Closed -> {
+                            val reason = sanitizeCodexPlusLogText(event.reason, sessionID) ?: "-"
+                            AppLog.network.info {
+                                "codex++ live thread: transport closed source=close_frame code=${event.code} reason=$reason"
+                            }
                             return@coroutineScope End(
                                 EndKind.TRANSPORT,
                                 acceptedAny = acceptedAny,
                                 hadBaseline = baseline.get() != null,
                             )
                         }
-                        SocketEvent.Stale -> {
-                            AppLog.network.info { "codex++ live thread: watchdog stale" }
+                        is SocketEvent.Stale -> {
+                            AppLog.network.info {
+                                "codex++ live thread: watchdog stale cause=${event.cause} idleMs=${event.idleMs}"
+                            }
                             runCatching { socket.cancel() }
                             return@coroutineScope End(
                                 EndKind.TRANSPORT,
@@ -385,7 +412,7 @@ internal class CodexPlusThreadLive(
                                 )
                             }
                             AppLog.network.info {
-                                "codex++ live thread: fallback (${status?.let { "upgrade=HTTP $it" } ?: "transport=${event.failure}"})"
+                                "codex++ live thread: transport failure status=${status ?: "-"} failure=${event.failure} next=${end.kind}"
                             }
                             return@coroutineScope end
                         }
@@ -404,8 +431,8 @@ internal class CodexPlusThreadLive(
     private sealed interface SocketEvent {
         data class Frame(val text: String) : SocketEvent
         data class Failed(val status: Int?, val retryAfter: String?, val failure: String) : SocketEvent
-        data object Closed : SocketEvent
-        data object Stale : SocketEvent
+        data class Closed(val code: Int, val reason: String) : SocketEvent
+        data class Stale(val cause: String, val idleMs: Long) : SocketEvent
     }
 
     private enum class EndKind { AUTH, UNSUPPORTED, MISMATCH, RECONNECT, BACKOFF, TRANSPORT }

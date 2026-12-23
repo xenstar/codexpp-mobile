@@ -566,7 +566,7 @@ object MediaReferenceResolver {
                 // Codex++ images are fetched from the desktop's authenticated thread-image route
                 // and cached under the attachment's own id, like a decoded media blob.
                 return try {
-                    val data = CodexPlusAdapter.loadThreadImage(server, threadID, path)
+                    val data = CodexPlusAdapter.loadThreadImage(server, threadID, path, attachment.codexPlusSource ?: "unknown")
                     CachedImage.thumbnail(attachment.id, data)?.let { MediaImageResult.Success(it) }
                         ?: MediaImageResult.Failure(MediaAttachmentFailure.Unavailable)
                 } catch (cancelled: CancellationException) {
